@@ -604,9 +604,9 @@ export type EmbedOutboxRow = typeof embedOutbox.$inferSelect;
 export type NewEmbedOutboxRow = typeof embedOutbox.$inferInsert;
 
 // ─── Pending Turns (crash-recovery for in-flight agent turns) ─────────────────
-// One row per user-initiated agent turn, written before llmExecutor.chat() runs
+// One row per user-initiated agent turn, written when the turn is queued
 // and deleted once the turn completes (reply delivered + persisted). A row that
-// survives a restart marks a turn that was in flight when the process died: on
+// survives a restart marks a turn running or waiting when the process died: on
 // startup those rows are re-enqueued and resumed. The already-executed steps are
 // recovered from `conversation_steps` (keyed by the same turnId); this table only
 // holds what's needed to re-drive the turn — the request, who runs it, and where
