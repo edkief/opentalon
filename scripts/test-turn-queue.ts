@@ -134,7 +134,7 @@ async function main(): Promise<void> {
   // the queue is checked in its source.
   console.log('\ntelegram turns use the user lane (source invariants)');
   {
-    const source = readFileSync(join(import.meta.dirname, '..', 'src/lib/telegram/message.ts'), 'utf8');
+    const source = readFileSync(join(__dirname, '..', 'src/lib/telegram/message.ts'), 'utf8');
     const entry = source.slice(source.indexOf('export async function executeTurn'), source.indexOf('async function runTurn'));
     const body = source.slice(source.indexOf('async function runTurn'));
     eq('executeTurn runs the turn on the user lane',
