@@ -10,6 +10,7 @@ import { runAuxPass } from './aux-pass';
 import type { AuxPhase } from './aux-pass';
 import { extractUsage } from './usage';
 import { runStreamedGeneration } from './streamed-step';
+import { raceAbort } from './abort-race';
 import { prependToUserContent, toModelMessages } from './turn-parts';
 import { setRagContext, consumeRagContext } from './rag-store';
 import { retrieveContext } from '../memory';
@@ -944,8 +945,10 @@ You are running as a background specialist. When you need multiple sub-tasks don
       // Subset (progressive) vs full GenerateTextResult (classic) — downstream
       // reads .text/.steps/.usage, present on both; typed any to match the
       // file's existing result handling and satisfy ChatResponse.result.
-      const result: GenerationResult = progressiveSteps
-        ? await runStreamedGeneration(genArgs, {
+      // Raced against the turn's own cancel signal so a force `/cancel` ends the
+      // turn even while a tool is running (#99). Only user turns have one.
+      const generation: Promise<GenerationResult> = progressiveSteps
+        ? runStreamedGeneration(genArgs, {
             sessionId: chatId ?? 'web',
             agentId,
             specialistId: specialistId ?? orchestrationRunId,
@@ -954,7 +957,8 @@ You are running as a background specialist. When you need multiple sub-tasks don
             model: resolved.modelString,
             makeStepId: (n) => makeStepId('main', n),
           })
-        : await generateText(genArgs);
+        : generateText(genArgs);
+      const result: GenerationResult = await raceAbort(generation, turnCancel?.signal);
 
       const durationMs = Date.now() - genStart;
       const usage = result.usage;
@@ -1145,7 +1149,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
 
         await guardAuxPass('finalise', finaliseModel, async () => {
           if (progressiveSteps) {
-            await runStreamedGeneration(finaliseArgs, {
+            await raceAbort(runStreamedGeneration(finaliseArgs, {
               sessionId: chatId ?? 'web',
               agentId,
               specialistId: specialistId ?? orchestrationRunId,
@@ -1153,9 +1157,9 @@ You are running as a background specialist. When you need multiple sub-tasks don
               phase: 'finalise',
               model: finaliseModel.modelString,
               makeStepId: (n) => makeStepId('finalise', n),
-            });
+            }), turnCancel?.signal);
           } else {
-            await generateText(finaliseArgs);
+            await raceAbort(generateText(finaliseArgs), turnCancel?.signal);
           }
         });
         if (replacementText !== undefined) {

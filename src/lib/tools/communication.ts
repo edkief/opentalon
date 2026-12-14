@@ -36,7 +36,7 @@ export function getCommunicationTools(opts?: BuiltInToolsOpts): ToolSet {
           .optional()
           .describe('Optional friendly message to include when prompting the user for the secret'),
       }),
-      execute: async (input) => {
+      execute: async (input, options?: { abortSignal?: AbortSignal }) => {
         const uid = crypto.randomUUID();
         const ttlMinutes = 15;
         const publicBaseUrl = process.env.PUBLIC_BASE_URL ?? 'http://localhost:3000';
@@ -65,8 +65,9 @@ export function getCommunicationTools(opts?: BuiltInToolsOpts): ToolSet {
 
           // A `/cancel` while we're parked here must not wait out the 15-minute
           // TTL — the user who would have answered this prompt is the one who
-          // just cancelled it.
-          if (opts.chatId && turnCancellation.requested(opts.chatId)) {
+          // just cancelled it. The signal covers a force cancel: that turn is
+          // already unregistered by now (see abort-race.ts).
+          if (options?.abortSignal?.aborted || (opts.chatId && turnCancellation.requested(opts.chatId))) {
             return 'Secret request abandoned — the user cancelled this turn.';
           }
 
@@ -139,7 +140,7 @@ export function getCommunicationTools(opts?: BuiltInToolsOpts): ToolSet {
               'full context. A plain string is used as both label and description.',
           ),
       }),
-      execute: async (input) => {
+      execute: async (input, callOptions?: { abortSignal?: AbortSignal }) => {
         const chatId = memoryChatId;
         if (!chatId) return 'Cannot determine chat ID for user input request';
 
@@ -168,7 +169,10 @@ export function getCommunicationTools(opts?: BuiltInToolsOpts): ToolSet {
 
           // Same as the secret-request wait: `/cancel` ends the poll rather
           // than leaving the turn parked on a question nobody will answer.
-          if (turnCancellation.requested(chatId)) {
+          // The question is expired too, or the user's next message would be
+          // taken as its answer instead of starting a turn.
+          if (callOptions?.abortSignal?.aborted || turnCancellation.requested(chatId)) {
+            await expireUserInput(inputId);
             return 'Guidance request abandoned — the user cancelled this turn.';
           }
 
