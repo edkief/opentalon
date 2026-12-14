@@ -2,6 +2,7 @@ import type { Context } from 'grammy';
 import { llmExecutor } from '../agent';
 import { schedulerService } from '../scheduler';
 import { addMessage, getConversationHistory, getActiveAgent, recordPendingTurn, clearPendingTurn } from '../db';
+import { enqueueForTurn, hasQueuedTurn } from '../concurrency/turn-queue';
 import { ensureThread, telegramThread } from '../threads';
 import { configManager } from '../config';
 import { getPendingUserInputsByChatId, resolveUserInput } from '../db/user-inputs';
@@ -183,49 +184,92 @@ export interface TurnParams {
 }
 
 /**
- * Runs one LLM turn for a given agent. Split out from handleMessage so the
- * `/agent <id> <request>` command can route a single request to a chosen agent
- * without changing the chat's active agent.
+ * Queues one LLM turn for a given agent and resolves when it has finished.
+ * Split out from handleMessage so the `/agent <id> <request>` command can route
+ * a single request to a chosen agent without changing the chat's active agent.
+ *
+ * User turns run one at a time per chat (#99). A turn loads the transcript when
+ * it starts and stores its answer when it ends, so two overlapping turns would
+ * both see the first question unanswered and both work on it. They have a lane
+ * of their own: background specialists and scheduled tasks hold the chat's
+ * default lane for their whole run, and the user must not wait for those.
+ *
+ * Anything a running turn may be blocked on (a guidance answer, an approval
+ * button, /cancel) is handled before this point and must never be queued here.
  */
 export async function executeTurn(ctx: Context, params: TurnParams): Promise<void> {
-  const { chatId, messageId, from, text, scope, agentId: activeAgent, attributionLabel, breadcrumbAgentId } = params;
+  const key = { chatId: params.chatId, threadId: params.threadId ?? params.chatId };
+  // 👌 = received, waiting for the turn in progress; 👀 replaces it at the start.
+  const ack = hasQueuedTurn(key, 'user')
+    ? ctx.react('👌').then(() => {}, () => {})
+    : Promise.resolve();
+
+  // One turn id groups the user message, intermediate steps, the reply, and
+  // any specialists spawned along the way.
+  const turnId = crypto.randomUUID();
+
+  // Annotate the sender only in shared (group) chats, where several people
+  // funnel through one chat_id and the agent needs to tell them apart. In a
+  // private DM it's always the same person, so we skip it — the annotation
+  // otherwise reads like a quoted header and nudges the model into
+  // third-person ("if the user wants...") instead of talking to them.
+  const prefix = params.scope === 'shared' ? senderPrefix(params.from) : '';
+  const userContent = prefix ? `${prefix}\n\n${params.text}` : params.text;
+
+  // Crash recovery: record the turn as in-flight while it waits, not once it
+  // starts, or a restart would silently drop every message still in the queue.
+  // Cleared in runTurn's `finally` on completion (success or handled error); a
+  // row that outlives the process marks a turn to resume on startup. The user
+  // message and its steps (persisted as they complete) supply everything needed
+  // to replay it. Not awaited here: nothing may come between the check above and
+  // taking a place in the queue, or messages could swap order.
+  const recorded = configManager.get().llm?.resumeTurnsOnRestart === true
+    ? recordPendingTurn({
+        turnId,
+        chatId: params.chatId,
+        // Resuming into the wrong thread would replay a stale prompt into the
+        // wrong transcript, so the thread is part of the recovery record.
+        threadId: key.threadId,
+        agentId: params.agentId,
+        messageId: params.messageId,
+        scope: params.scope,
+        userContent,
+        modelOverride: chatModelPins.get(params.chatId) ?? null,
+      })
+    : undefined;
+
+  await enqueueForTurn(key, () => runTurn(ctx, params, { turnId, userContent, ack, recorded }), 'user');
+}
+
+/** What executeTurn settles when a message arrives, before its turn can start. */
+interface QueuedTurn {
+  turnId: string;
+  /** The message as shown to the model and stored, incl. any sender prefix. */
+  userContent: string;
+  /** Settles once the "waiting" reaction, if any, has been sent. Never rejects. */
+  ack: Promise<void>;
+  /** The crash-recovery record being written; undefined when recovery is off. */
+  recorded: Promise<void> | undefined;
+}
+
+async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Promise<void> {
+  const { chatId, messageId, text, scope, agentId: activeAgent, attributionLabel, breadcrumbAgentId } = params;
+  const { turnId, userContent, ack, recorded } = queued;
   const threadId = params.threadId ?? chatId;
 
-  ctx.react('👀').catch(() => {});
+  ack.then(() => ctx.react('👀')).catch(() => {});
   ctx.replyWithChatAction('typing').catch(() => {});
   const typingInterval = setInterval(() => {
     ctx.replyWithChatAction('typing').catch(() => {});
   }, 4000);
 
-  // When crash recovery is on, a pending-turn record is written before the turn
-  // runs and cleared in `finally`. Tracked out here so `finally` can see it
-  // regardless of where inside the try the turn got to.
-  const resumeEnabled = configManager.get().llm?.resumeTurnsOnRestart === true;
-  let recordedTurnId: string | undefined;
-
-  // User messages are always processed immediately — never queued behind background
-  // job callbacks. The turn queue is used exclusively for serialising callbacks.
   try {
     const turnJobIds = new Set<string>();
-    // One turn id groups the user message, intermediate steps, the reply, and
-    // any specialists spawned along the way. Generated before tool building so
-    // spawn_specialist can stamp it onto specialist runs.
-    const turnId = crypto.randomUUID();
     const [tools, history, skillsSummary] = await Promise.all([
       buildTools(ctx, chatId, scope, turnJobIds, turnId, activeAgent),
       getConversationHistory(chatId, activeAgent, 20),
       getSkillsSummary(),
     ]);
-
-    // Annotate the sender only in shared (group) chats, where several people
-    // funnel through one chat_id and the agent needs to tell them apart. In a
-    // private DM it's always the same person, so we skip it — the annotation
-    // otherwise reads like a quoted header and nudges the model into
-    // third-person ("if the user wants...") instead of talking to them.
-    // Only the message shown to the LLM/stored carries it; memory ingestion
-    // below keeps the raw text.
-    const prefix = scope === 'shared' ? senderPrefix(from) : '';
-    const userContent = prefix ? `${prefix}\n\n${text}` : text;
 
     const messages: Message[] = [
       ...history.map((m) => ({
@@ -240,26 +284,6 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     await addMessage(chatId, threadId, messageId, 'user', userContent, activeAgent, undefined, turnId).catch(err => {
       console.error('[DB] Failed to store user message:', err);
     });
-
-    // Crash recovery: record this turn as in-flight before the LLM runs. Cleared
-    // in `finally` on completion (success or handled error); a row that outlives
-    // the process marks a turn to resume on startup. The user message and its
-    // steps (persisted as they complete) supply everything needed to replay it.
-    if (resumeEnabled) {
-      recordedTurnId = turnId;
-      await recordPendingTurn({
-        turnId,
-        chatId,
-        // Resuming into the wrong thread would replay a stale prompt into the
-        // wrong transcript, so the thread is part of the recovery record.
-        threadId,
-        agentId: activeAgent,
-        messageId,
-        scope,
-        userContent,
-        modelOverride: chatModelPins.get(chatId) ?? null,
-      });
-    }
 
     const skillsContext = skillsSummary
       ? `\n\nAvailable skills (use skill_get to read full instructions before running):\n${skillsSummary}`
@@ -294,8 +318,9 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     const outbound = attributionLabel ? `🤖 ${attributionLabel}:\n\n${replyText}` : replyText;
     await replyChunked(ctx, outbound);
 
-    // Persist assistant reply to DB (fire and forget)
-    addMessage(chatId, threadId, messageId, 'assistant', replyText, activeAgent, {
+    // Awaited, like the breadcrumb below: the next queued turn loads the
+    // transcript as soon as this one ends, and must find the answer in it.
+    await addMessage(chatId, threadId, messageId, 'assistant', replyText, activeAgent, {
       ...extractUsage(response.result?.totalUsage ?? response.result?.usage),
       model: response.provider,
     }, response.turnId ?? turnId, buildTurnParts(response.responseMessages)).catch(err => {
@@ -305,7 +330,7 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     // Breadcrumb: record the one-off detour in the active agent's own thread so
     // it stays coherent about work it delegated but did not run itself.
     if (breadcrumbAgentId && breadcrumbAgentId !== activeAgent) {
-      addMessage(
+      await addMessage(
         chatId,
         threadId,
         messageId,
@@ -354,8 +379,10 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     clearInterval(typingInterval);
     // Turn finished (delivered or errored out) — drop its recovery record so it
     // is not re-run on the next restart. Only a hard crash skips this.
-    if (recordedTurnId) {
-      await clearPendingTurn(recordedTurnId).catch(err =>
+    // The write is awaited first so a fast turn can't clear it before it lands.
+    if (recorded) {
+      await recorded;
+      await clearPendingTurn(turnId).catch(err =>
         console.error('[DB] Failed to clear pending turn:', err),
       );
     }

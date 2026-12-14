@@ -1,10 +1,11 @@
 /**
  * Unit tests for the turn cancellation registry behind /cancel.
- * Covers src/lib/agent/cancellation.ts.
+ * Covers src/lib/agent/cancellation.ts and abort-race.ts.
  * Run: pnpm test:cancellation
  */
 
 import { turnCancellation, cancellationRegistry } from '../src/lib/agent/cancellation';
+import { raceAbort } from '../src/lib/agent/abort-race';
 
 let passed = 0;
 let failed = 0;
@@ -102,5 +103,54 @@ console.log('\nre-registering the same chat replaces the stale entry');
   turnCancellation.unregister('chat-g', 'turn-2');
 }
 
-console.log(`\n${failed === 0 ? '[OK]' : '[FAIL]'} ${passed} passed, ${failed} failed`);
-process.exit(failed === 0 ? 0 : 1);
+async function abortRace(): Promise<void> {
+  const outcome = (p: Promise<unknown>) =>
+    p.then((v) => `value:${v}`, (e: Error) => `${e.name}:${e.message}`);
+
+  console.log('\nforce cancel does not wait for a tool that ignores the signal (#99)');
+  {
+    const t = turnCancellation.register('chat-h', 'turn-1');
+    const hungTool = new Promise<string>(() => {});
+    const raced = outcome(raceAbort(hungTool, t.signal));
+    turnCancellation.request('chat-h', 'force');
+    eq('rejects with an AbortError at once', await raced, 'AbortError:Turn cancelled');
+    turnCancellation.unregister('chat-h', 'turn-1');
+  }
+
+  console.log('\ngraceful cancel lets the running step finish');
+  {
+    const t = turnCancellation.register('chat-i', 'turn-1');
+    const raced = outcome(raceAbort(new Promise((r) => setTimeout(() => r('done'), 10)), t.signal));
+    turnCancellation.request('chat-i');
+    eq('the step result is kept', await raced, 'value:done');
+    turnCancellation.unregister('chat-i', 'turn-1');
+  }
+
+  console.log('\nwithout an abort the work decides');
+  {
+    const { signal } = new AbortController();
+    eq('value passes through', await outcome(raceAbort(Promise.resolve('ok'), signal)), 'value:ok');
+    eq('error passes through', await outcome(raceAbort(Promise.reject(new Error('503')), signal)), 'Error:503');
+    eq('no signal', await outcome(raceAbort(Promise.resolve('ok'), undefined)), 'value:ok');
+    eq('already aborted', await outcome(raceAbort(new Promise(() => {}), AbortSignal.abort())), 'AbortError:Turn cancelled');
+  }
+
+  console.log('\nabandoned work that fails later is not an unhandled rejection');
+  {
+    let unhandled = 0;
+    const count = () => { unhandled++; };
+    process.on('unhandledRejection', count);
+    const controller = new AbortController();
+    const raced = outcome(raceAbort(new Promise((_, rej) => setTimeout(() => rej(new Error('late')), 5)), controller.signal));
+    controller.abort();
+    await raced;
+    await new Promise((r) => setTimeout(r, 20));
+    process.off('unhandledRejection', count);
+    eq('none reported', unhandled, 0);
+  }
+}
+
+void abortRace().then(() => {
+  console.log(`\n${failed === 0 ? '[OK]' : '[FAIL]'} ${passed} passed, ${failed} failed`);
+  process.exit(failed === 0 ? 0 : 1);
+});

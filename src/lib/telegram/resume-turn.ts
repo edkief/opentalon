@@ -8,6 +8,7 @@ import { reconstructTurnMessages } from '../agent/resume';
 import { createSpecialistTools } from '../agent/specialist';
 import { agentRegistry } from '../soul';
 import { getBuiltInTools, getRegisteredTools, getWorkspaceDir, getSkillsSummary } from '../tools';
+import { getTurnMessages } from '../db/conversation';
 import {
   addMessage,
   getConversationHistory,
@@ -21,7 +22,8 @@ import { isChatText } from '../agent/types';
 import type { Message } from '../agent/types';
 import { buildTurnParts } from '../agent/turn-parts';
 import { extractUsage } from '../agent/usage';
-import { enqueueForChat } from './state';
+import { enqueueForTurn } from '../concurrency/turn-queue';
+import { planRecovery } from './recovery-plan';
 import { IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS } from './format';
 import { sendToChat, getBot } from './send';
 import { createChatApprover } from '../channels/approval';
@@ -29,22 +31,11 @@ import { createChatApprover } from '../channels/approval';
 /**
  * Startup crash recovery: find every turn still marked in-flight and re-drive
  * it. Called once on boot, after the bot is initialized so replies can be
- * delivered. No-op unless llm.resumeTurnsOnRestart is enabled. Each surviving
- * turn is dispatched onto its own per-chat queue via resumeTurn(), so recovery
- * never blocks startup and recovered turns serialise correctly against live
- * traffic.
- *
- * The intent is to rescue turns interrupted by a *spurious restart*, not to
- * replay history — a turn that failed while the process was alive is already
- * cleared in executeTurn's `finally` and never reaches here. To keep a stale or
- * leaked pile-up from becoming a replay storm, three guards run before anything
- * is dispatched (all clear, never resume, the rows they reject):
- *   1. Recency window — anything older than resumeTurnsMaxAgeMinutes is swept; a
- *      genuine interruption is seconds-to-minutes old.
- *   2. Per-chat dedup — at most the newest surviving turn per chat is resumed,
- *      so "dozens of threads on one chat" can't fan out into a burst of replies.
- *   3. Global cap — if more than resumeTurnsMaxRecovered still survive, only the
- *      newest are resumed; the rest are swept as a backstop.
+ * delivered. No-op unless llm.resumeTurnsOnRestart is enabled. A turn that failed
+ * while the process was alive is already cleared in runTurn's `finally` and never
+ * reaches here; planRecovery decides which of the rest are resumed. They go onto
+ * their chat's user lane via resumeTurn(), so recovery never blocks startup and
+ * recovered turns run in order, ahead of messages that arrive later.
  */
 export async function recoverPendingTurns(): Promise<void> {
   const cfg = configManager.get().llm ?? {};
@@ -60,44 +51,15 @@ export async function recoverPendingTurns(): Promise<void> {
   if (pending.length === 0) return;
   console.log(`[ResumeTurn] Found ${pending.length} in-flight turn(s) after restart; applying recovery guards.`);
 
-  const sweep = (turn: PendingTurn, reason: string): void => {
+  const { resume: toResume, sweep } = planRecovery(pending, {
+    maxAgeMinutes: cfg.resumeTurnsMaxAgeMinutes ?? 10,
+    maxRecovered: cfg.resumeTurnsMaxRecovered ?? 20,
+  });
+  for (const { turn, reason } of sweep) {
     console.warn(`[ResumeTurn] Sweeping turn ${turn.turnId} (chat ${turn.chatId}): ${reason}.`);
     clearPendingTurn(turn.turnId).catch((err) =>
       console.error(`[ResumeTurn] Failed to sweep turn ${turn.turnId}:`, err),
     );
-  };
-  const createdMs = (t: PendingTurn): number => new Date(t.createdAt).getTime();
-
-  // 1. Recency window — sweep anything interrupted too long ago to be a spurious
-  //    restart (also drains rows leaked by an earlier failed cleanup).
-  const maxAgeMinutes = cfg.resumeTurnsMaxAgeMinutes ?? 10;
-  const cutoff = Date.now() - maxAgeMinutes * 60_000;
-  const recent = pending.filter((t) => {
-    if (createdMs(t) >= cutoff) return true;
-    sweep(t, `older than ${maxAgeMinutes}m recency window`);
-    return false;
-  });
-
-  // 2. Per-chat dedup — keep only the newest turn per chat, sweep the rest.
-  const newestPerChat = new Map<string, PendingTurn>();
-  for (const turn of recent) {
-    const held = newestPerChat.get(turn.chatId);
-    if (!held) {
-      newestPerChat.set(turn.chatId, turn);
-    } else if (createdMs(turn) > createdMs(held)) {
-      newestPerChat.set(turn.chatId, turn);
-      sweep(held, `superseded by a newer in-flight turn on the same chat`);
-    } else {
-      sweep(turn, `superseded by a newer in-flight turn on the same chat`);
-    }
-  }
-
-  // 3. Global cap — newest-first, resume up to the cap, sweep any overflow.
-  const maxRecovered = cfg.resumeTurnsMaxRecovered ?? 20;
-  const ordered = [...newestPerChat.values()].sort((a, b) => createdMs(b) - createdMs(a));
-  const toResume = ordered.slice(0, maxRecovered);
-  for (const turn of ordered.slice(maxRecovered)) {
-    sweep(turn, `exceeds global recovery cap of ${maxRecovered}`);
   }
 
   if (toResume.length === 0) {
@@ -120,25 +82,28 @@ export async function recoverPendingTurns(): Promise<void> {
  * re-run when no steps are reconstructable), delivers the reply over the bot
  * API, and clears the recovery record.
  *
- * Runs on the per-chat queue so a recovered turn never interleaves with live
+ * Runs on the chat's user lane so a recovered turn never interleaves with live
  * message processing for the same chat.
  */
 export async function resumeTurn(pending: PendingTurn): Promise<void> {
-  const maxAttempts = configManager.get().llm?.resumeTurnsMaxAttempts ?? 3;
-  const attempts = await incrementTurnAttempts(pending.turnId);
-  if (attempts > maxAttempts) {
-    console.error(
-      `[ResumeTurn] Turn ${pending.turnId} exceeded ${maxAttempts} recovery attempts — abandoning to avoid a crash loop.`,
-    );
-    await clearPendingTurn(pending.turnId);
-    await sendToChat(
-      pending.chatId,
-      "⚠️ I was working on your previous request when I restarted, but I couldn't recover it. Please send it again.",
-    ).catch(() => {});
-    return;
-  }
+  const key = { chatId: pending.chatId, threadId: pending.threadId ?? pending.chatId };
+  void enqueueForTurn(key, async () => {
+    // Counted when the turn starts, so a waiting turn doesn't lose its attempts
+    // to the one ahead of it crashing the process.
+    const maxAttempts = configManager.get().llm?.resumeTurnsMaxAttempts ?? 3;
+    const attempts = await incrementTurnAttempts(pending.turnId);
+    if (attempts > maxAttempts) {
+      console.error(
+        `[ResumeTurn] Turn ${pending.turnId} exceeded ${maxAttempts} recovery attempts — abandoning to avoid a crash loop.`,
+      );
+      await clearPendingTurn(pending.turnId);
+      await sendToChat(
+        pending.chatId,
+        "⚠️ I was working on your previous request when I restarted, but I couldn't recover it. Please send it again.",
+      ).catch(() => {});
+      return;
+    }
 
-  enqueueForChat(pending.chatId, async () => {
     const { turnId, chatId, agentId, messageId, scope, userContent, modelOverride } = pending;
     // Rows written by a pod that predates the dual write carry a NULL thread_id.
     // chatId is the root-thread id, so this is the pre-threads behaviour —
@@ -155,6 +120,13 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
     console.log(`[ResumeTurn] Resuming turn ${turnId} for chat ${chatId} (attempt ${attempts}/${maxAttempts})`);
 
     try {
+      // A message still waiting for its turn when the process died (#99) was
+      // recorded but never reached the transcript.
+      const stored = await getTurnMessages(turnId);
+      if (!stored.some((m) => m.role === 'user')) {
+        await addMessage(chatId, threadId, messageId, 'user', userContent, agentId, undefined, turnId);
+      }
+
       // Prior conversation, excluding THIS turn's rows — the user message is
       // re-added below and any partial assistant text was never persisted.
       const historyRows = await getConversationHistory(chatId, agentId, 20);
@@ -227,7 +199,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
       // on the next restart (bounded by resumeTurnsMaxAttempts above).
       console.error(`[ResumeTurn] Failed to resume turn ${turnId}:`, err);
     }
-  });
+  }, 'user');
 }
 
 /**

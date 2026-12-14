@@ -4,6 +4,8 @@
  * Run: pnpm test:turn-queue
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   enqueueForTurn,
   hasQueuedTurn,
@@ -84,6 +86,76 @@ async function main(): Promise<void> {
     eq('tracked while in flight', hasQueuedTurn('chat-leak'), true);
     await settle();
     eq('dropped once drained', hasQueuedTurn('chat-leak'), false);
+  }
+
+  console.log('\nlanes: user turns and background jobs do not wait for each other');
+  {
+    const log: string[] = [];
+    let releaseJob!: () => void;
+    const jobHeld = new Promise<void>((r) => { releaseJob = r; });
+    const job = enqueueForTurn('chat-l', async () => { log.push('job:start'); await jobHeld; log.push('job:end'); });
+    await enqueueForTurn('chat-l', async () => { log.push('user'); }, 'user');
+    eq('a user turn finishes while a background job still runs', log, ['job:start', 'user']);
+    eq('the job lane is still busy', hasQueuedTurn('chat-l'), true);
+    eq('the user lane is free', hasQueuedTurn('chat-l', 'user'), false);
+    releaseJob();
+    await job;
+
+    let releaseUser!: () => void;
+    const userHeld = new Promise<void>((r) => { releaseUser = r; });
+    let jobRan = false;
+    const user = enqueueForTurn('chat-l', () => userHeld, 'user');
+    // A user turn that spawns a background specialist: the job starts without
+    // waiting for the turn that spawned it.
+    await enqueueForTurn('chat-l', async () => { jobRan = true; });
+    eq('a background job runs while a user turn is still going', jobRan, true);
+    releaseUser();
+    await user;
+  }
+
+  console.log('\nuser lane: the second question sees the first answer (#99)');
+  {
+    const transcript: string[] = [];
+    const seen: Record<string, string[]> = {};
+    const turn = (n: number, ms: number) => async () => {
+      transcript.push(`Q${n}`);
+      seen[`Q${n}`] = [...transcript];
+      await sleep(ms);
+      transcript.push(`A${n}`);
+    };
+    const first = enqueueForTurn('chat-q', turn(1, 30), 'user');
+    eq('busy while the first turn runs', hasQueuedTurn('chat-q', 'user'), true);
+    await Promise.all([first, enqueueForTurn('chat-q', turn(2, 1), 'user')]);
+    eq('turn 2 starts from a complete transcript', seen.Q2, ['Q1', 'A1', 'Q2']);
+    eq('transcript order', transcript, ['Q1', 'A1', 'Q2', 'A2']);
+  }
+
+  // message.ts pulls in the LLM executor, which tsx can't load, so how it uses
+  // the queue is checked in its source.
+  console.log('\ntelegram turns use the user lane (source invariants)');
+  {
+    const source = readFileSync(join(__dirname, '..', 'src/lib/telegram/message.ts'), 'utf8');
+    const entry = source.slice(source.indexOf('export async function executeTurn'), source.indexOf('async function runTurn'));
+    const body = source.slice(source.indexOf('async function runTurn'));
+    eq('executeTurn runs the turn on the user lane',
+      /await enqueueForTurn\(key, \(\) => runTurn\(.*\), 'user'\)/.test(entry), true);
+    eq('history is loaded inside the queued turn, not before it',
+      [entry.includes('getConversationHistory'), body.includes('getConversationHistory')], [false, true]);
+    eq('every transcript write in the turn is awaited',
+      [(body.match(/addMessage\(/g) ?? []).length, (body.match(/await addMessage\(/g) ?? []).length], [3, 3]);
+    const inbound = source.slice(source.indexOf('async function handleInbound'), source.indexOf('export async function executeTurn'));
+    eq('a guidance answer is handled before anything is queued',
+      inbound.indexOf('resolveUserInput(') > 0 && inbound.indexOf('resolveUserInput(') < inbound.indexOf('executeTurn('), true);
+  }
+
+  console.log('\nthe returned promise');
+  {
+    let after = false;
+    const outcome = await enqueueForTurn('chat-p', async () => { throw new Error('boom (expected — logged above)'); }, 'user')
+      .then(() => 'resolved', () => 'rejected');
+    eq('resolves even when the task fails', outcome, 'resolved');
+    await enqueueForTurn('chat-p', async () => { await sleep(5); after = true; }, 'user');
+    eq('settles after the task is done', after, true);
   }
 
   console.log('\nper-thread flip: threads in one chat run in parallel');

@@ -5,15 +5,23 @@ import { eq, sql } from 'drizzle-orm';
 /**
  * Crash-recovery bookkeeping for in-flight agent turns.
  *
- * A row is written before `llmExecutor.chat()` runs (recordPendingTurn) and
+ * A row is written when a turn is queued (recordPendingTurn) and
  * deleted the moment the turn finishes — success or handled error — via a
- * `finally` in executeTurn. A `finally` runs on normal completion and on caught
+ * `finally` in runTurn. A `finally` runs on normal completion and on caught
  * errors but NOT when the process is killed mid-turn, so any row that survives a
- * restart is exactly a turn that was in flight when the process died. Startup
+ * restart is exactly a turn that was running or waiting when the process died. Startup
  * recovery lists those rows and re-drives them. See src/lib/telegram/resume-turn.ts.
  */
 
+/**
+ * Turns recorded by this process, which is still going to run them. The bot
+ * takes messages before startup recovery lists the table, so without this a
+ * message arriving in between would be run once live and once as "recovered".
+ */
+const liveTurnIds = new Set<string>();
+
 export async function recordPendingTurn(data: NewPendingTurn): Promise<void> {
+  liveTurnIds.add(data.turnId);
   try {
     await db
       .insert(pendingTurns)
@@ -33,15 +41,18 @@ export async function recordPendingTurn(data: NewPendingTurn): Promise<void> {
 export async function clearPendingTurn(turnId: string): Promise<void> {
   try {
     await db.delete(pendingTurns).where(eq(pendingTurns.turnId, turnId));
+    // Only once the row is gone: a listing racing this delete must still skip it.
+    liveTurnIds.delete(turnId);
   } catch (error) {
     console.error('[DB] Failed to clear pending turn:', error);
   }
 }
 
-/** All turns still marked in-flight — the recovery candidates on startup. */
+/** Turns left in-flight by an earlier process — the recovery candidates on startup. */
 export async function getInflightTurns(): Promise<PendingTurn[]> {
   try {
-    return await db.select().from(pendingTurns);
+    const rows = await db.select().from(pendingTurns);
+    return rows.filter((row) => !liveTurnIds.has(row.turnId));
   } catch (error) {
     console.error('[DB] Failed to load in-flight turns:', error);
     return [];

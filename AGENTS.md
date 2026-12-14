@@ -70,6 +70,9 @@ An agent with `executor: pi` runs **every** turn in pi (requires `harness.pi.ena
 | `agent/harness-steps.ts` | `HarnessStepFolder`: one `StepEvent` per model call; retry/compaction/failure/abort become marker steps (finishReason `retry`/`compaction`/`error`/`aborted`); gate decisions land on the tool call as `permission` |
 | `db/pg-safe.ts` | `pgSafe`/`pgSafeText` replace NUL bytes and unpaired surrogates with U+FFFD before every `conversations`/`conversation_steps` write; `truncateText` never splits a surrogate pair (#83) |
 | `db/conversation.ts` | `addMessage` never throws: on failure retries without `parts`, then emits an error step (`Reply could not be stored: …`) so the turn shows **failed** (#84) |
+| `concurrency/turn-queue.ts` | Per-chat queue with two independent lanes (#99). `user`: Telegram user turns, live and recovered, one at a time so each sees the previous answer. `default`: background specialists, scheduled/synthesis turns, embed turns. Never put user turns on `default` (they'd wait for every specialist), and never queue what a running turn may be blocked on (guidance answers, approvals, `/cancel`) |
+| `agent/abort-race.ts` | `raceAbort`: a force `/cancel` ends a user turn without waiting for the running tool, which may still finish on its own |
+| `telegram/message.ts`, `telegram/resume-turn.ts` | `executeTurn` queues, `runTurn` runs; transcript writes are awaited so the next turn sees them. With `llm.resumeTurnsOnRestart`, turns are recorded when queued and all resumed oldest first (`recovery-plan.ts`: age limit, global cap) |
 | `telegram/attachments.ts` | Inbound photos/documents/voice/audio/video (#97): downloaded into the workspace inbox, described in a note appended to the user text; images go on the current `Message.images` only (never stored), so history, crash recovery and pi get the note. Albums (`media_group_id`) are buffered 1.5 s into one turn. Groups still need a @mention (in the caption) or reply |
 | `telegram/scheduled-task.ts` | `runScheduledTask`: scheduled tasks, heartbeats, pg-boss background specialists |
 | `telegram/scheduled-resume.ts` | Step-limit resume (#86): `resume_run_<runId>_<n>` queues a one-off run of the same task/agent/chat replaying the stopped turn with `n` steps (`TaskData.resumeOfRunId`/`maxSteps`). Heartbeats get **Close task** only; legacy `resume_main_*` buttons say resume isn't available |
@@ -100,7 +103,7 @@ The pi adapter is vendored from edkief/ralph; keep each file's provenance header
 
 Tests: `test:pi-translate`, `test:pi-session`, `test:pi-task`, `test:pi-gate`, `test:agent-executor`, `test:harness-steps`, `test:harness-chat` (fixtures and `fake-pi.mjs` in `scripts/fixtures/pi/`). Real pi smoke test: `pnpm pi:smoke "<prompt>"`. New pi version: re-record fixtures (`scripts/fixtures/pi/README.md`) and widen `PI_VERSION_RANGE`.
 
-Other tests: `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:turn-data-db` (needs a migrated Postgres in `DATABASE_URL`, else skips).
+Other tests: `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:turn-data-db` (needs a migrated Postgres in `DATABASE_URL`, else skips).
 
 ## Configuration
 
