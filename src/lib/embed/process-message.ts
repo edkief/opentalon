@@ -47,7 +47,7 @@ export interface EmbedTurnRequest {
 
 /** Queue a turn. Returns immediately; the reply lands in the outbox. */
 export function enqueueEmbedTurn(req: EmbedTurnRequest): void {
-  enqueueForTurn(req.chatId, () => runEmbedTurn(req));
+  void enqueueForTurn(req.chatId, () => runEmbedTurn(req));
 }
 
 async function runEmbedTurn(req: EmbedTurnRequest): Promise<void> {

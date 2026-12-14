@@ -28,6 +28,14 @@
  * line to `threadId` is what enables per-thread concurrency — but read the
  * caveat on {@link __setSerializationKeyForTest} before doing it.
  *
+ * ## Lanes
+ *
+ * Each conversation has two independent chains (see {@link TurnLane}). Work in
+ * one lane never waits for the other: a background specialist holds the
+ * `default` lane for its whole run, and a person's next message must not wait
+ * for that. What must serialize is the `user` lane: two user turns over one
+ * transcript would both try to answer the first question (#99).
+ *
  * The map lives on `globalThis` so it survives Next.js dev HMR — the same
  * pattern `src/lib/channels/registry.ts:42` uses for the channel registry. A
  * module-level map would be re-created on reload and let a second turn start
@@ -73,7 +81,20 @@ export function turnKeyOf(key: TurnKey | string): string {
   return keyFn(toTurnKey(key));
 }
 
-/** One in-flight turn per key; different keys proceed in parallel. */
+/**
+ * Which of a conversation's two chains a task runs on:
+ *
+ *  - `user` — turns a person started on Telegram, live or recovered after a restart.
+ *  - `default` — everything else: background specialists, scheduled tasks,
+ *    synthesis turns, and the embed channel's turns.
+ */
+export type TurnLane = 'default' | 'user';
+
+function laneKey(key: TurnKey | string, lane: TurnLane): string {
+  return `${lane}:${turnKeyOf(key)}`;
+}
+
+/** One in-flight turn per lane and key; different keys proceed in parallel. */
 function queues(): Map<string, Promise<void>> {
   const g = globalThis as typeof globalThis & { __turnQueues?: Map<string, Promise<void>> };
   if (!g.__turnQueues) g.__turnQueues = new Map();
@@ -81,14 +102,21 @@ function queues(): Map<string, Promise<void>> {
 }
 
 /**
- * Serialize a task behind any prior task queued for the same conversation.
+ * Serialize a task behind any prior task queued on the same lane of the same
+ * conversation.
  *
- * Returns immediately — the task runs on the chain, and a rejection is logged
- * rather than propagated so one failed turn never stalls the ones behind it.
+ * The task is queued synchronously, so call order is run order. The returned
+ * promise settles once the task has finished and never rejects: a failure is
+ * logged rather than propagated, so one failed turn never stalls the ones
+ * behind it. Callers that don't care when the task ends can ignore it.
  */
-export function enqueueForTurn(key: TurnKey | string, task: () => Promise<void>): void {
+export function enqueueForTurn(
+  key: TurnKey | string,
+  task: () => Promise<void>,
+  lane: TurnLane = 'default',
+): Promise<void> {
   const map = queues();
-  const k = turnKeyOf(key);
+  const k = laneKey(key, lane);
   const prev = map.get(k) ?? Promise.resolve();
   const next = prev
     .then(task)
@@ -99,11 +127,12 @@ export function enqueueForTurn(key: TurnKey | string, task: () => Promise<void>)
       if (map.get(k) === next) map.delete(k);
     });
   map.set(k, next);
+  return next;
 }
 
-/** True when a turn is queued or running for this conversation. Test/diagnostic use. */
-export function hasQueuedTurn(key: TurnKey | string): boolean {
-  return queues().has(turnKeyOf(key));
+/** True when a turn is queued or running on this lane of the conversation. */
+export function hasQueuedTurn(key: TurnKey | string, lane: TurnLane = 'default'): boolean {
+  return queues().has(laneKey(key, lane));
 }
 
 /**

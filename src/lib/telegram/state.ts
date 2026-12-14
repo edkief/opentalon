@@ -13,15 +13,16 @@ export const chatModelPins = new Map<string, string>();
 export const chatScopeOverrides = new Map<string, MemoryScope>();
 
 /**
- * Serialize a task behind any prior task queued for the same chat, so job
- * callbacks never race with active message processing.
+ * Serialize a background job behind any prior job queued for the same chat.
+ * User turns run on their own lane (see executeTurn in `message.ts`) and
+ * neither wait for these jobs nor hold them up.
  *
  * Thin wrapper over the process-wide queue in
  * `src/lib/concurrency/turn-queue.ts`; a bare chatId names that chat's root
  * thread.
  */
 export function enqueueForChat(chatId: string, task: () => Promise<void>): void {
-  enqueueForTurn(chatId, task);
+  void enqueueForTurn(chatId, task);
 }
 
 /** Returns the current tool allowlist from config (re-read on every call for hot reload). */
