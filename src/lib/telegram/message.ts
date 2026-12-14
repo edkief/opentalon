@@ -2,6 +2,7 @@ import type { Context } from 'grammy';
 import { llmExecutor } from '../agent';
 import { schedulerService } from '../scheduler';
 import { addMessage, getConversationHistory, getActiveAgent, recordPendingTurn, clearPendingTurn } from '../db';
+import { enqueueForTurn, hasQueuedTurn } from '../concurrency/turn-queue';
 import { ensureThread, telegramThread } from '../threads';
 import { configManager } from '../config';
 import { getPendingUserInputsByChatId, resolveUserInput } from '../db/user-inputs';
@@ -183,15 +184,33 @@ export interface TurnParams {
 }
 
 /**
- * Runs one LLM turn for a given agent. Split out from handleMessage so the
- * `/agent <id> <request>` command can route a single request to a chosen agent
- * without changing the chat's active agent.
+ * Queues one LLM turn for a given agent and resolves when it has finished.
+ * Split out from handleMessage so the `/agent <id> <request>` command can route
+ * a single request to a chosen agent without changing the chat's active agent.
+ *
+ * User turns run one at a time per chat (#99). A turn loads the transcript when
+ * it starts and stores its answer when it ends, so two overlapping turns would
+ * both see the first question unanswered and both work on it. They have a lane
+ * of their own: background specialists and scheduled tasks hold the chat's
+ * default lane for their whole run, and the user must not wait for those.
+ *
+ * Anything a running turn may be blocked on (a guidance answer, an approval
+ * button, /cancel) is handled before this point and must never be queued here.
  */
 export async function executeTurn(ctx: Context, params: TurnParams): Promise<void> {
+  const key = { chatId: params.chatId, threadId: params.threadId ?? params.chatId };
+  // 👌 = received, waiting for the turn in progress; 👀 replaces it at the start.
+  const ack = hasQueuedTurn(key, 'user')
+    ? ctx.react('👌').then(() => {}, () => {})
+    : Promise.resolve();
+  await enqueueForTurn(key, () => runTurn(ctx, params, ack), 'user');
+}
+
+async function runTurn(ctx: Context, params: TurnParams, ack: Promise<void>): Promise<void> {
   const { chatId, messageId, from, text, scope, agentId: activeAgent, attributionLabel, breadcrumbAgentId } = params;
   const threadId = params.threadId ?? chatId;
 
-  ctx.react('👀').catch(() => {});
+  ack.then(() => ctx.react('👀')).catch(() => {});
   ctx.replyWithChatAction('typing').catch(() => {});
   const typingInterval = setInterval(() => {
     ctx.replyWithChatAction('typing').catch(() => {});
@@ -203,8 +222,6 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
   const resumeEnabled = configManager.get().llm?.resumeTurnsOnRestart === true;
   let recordedTurnId: string | undefined;
 
-  // User messages are always processed immediately — never queued behind background
-  // job callbacks. The turn queue is used exclusively for serialising callbacks.
   try {
     const turnJobIds = new Set<string>();
     // One turn id groups the user message, intermediate steps, the reply, and
@@ -294,8 +311,9 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     const outbound = attributionLabel ? `🤖 ${attributionLabel}:\n\n${replyText}` : replyText;
     await replyChunked(ctx, outbound);
 
-    // Persist assistant reply to DB (fire and forget)
-    addMessage(chatId, threadId, messageId, 'assistant', replyText, activeAgent, {
+    // Awaited, like the breadcrumb below: the next queued turn loads the
+    // transcript as soon as this one ends, and must find the answer in it.
+    await addMessage(chatId, threadId, messageId, 'assistant', replyText, activeAgent, {
       ...extractUsage(response.result?.totalUsage ?? response.result?.usage),
       model: response.provider,
     }, response.turnId ?? turnId, buildTurnParts(response.responseMessages)).catch(err => {
@@ -305,7 +323,7 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
     // Breadcrumb: record the one-off detour in the active agent's own thread so
     // it stays coherent about work it delegated but did not run itself.
     if (breadcrumbAgentId && breadcrumbAgentId !== activeAgent) {
-      addMessage(
+      await addMessage(
         chatId,
         threadId,
         messageId,

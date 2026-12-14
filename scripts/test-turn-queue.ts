@@ -4,6 +4,8 @@
  * Run: pnpm test:turn-queue
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   enqueueForTurn,
   hasQueuedTurn,
@@ -126,6 +128,24 @@ async function main(): Promise<void> {
     await Promise.all([first, enqueueForTurn('chat-q', turn(2, 1), 'user')]);
     eq('turn 2 starts from a complete transcript', seen.Q2, ['Q1', 'A1', 'Q2']);
     eq('transcript order', transcript, ['Q1', 'A1', 'Q2', 'A2']);
+  }
+
+  // message.ts pulls in the LLM executor, which tsx can't load, so how it uses
+  // the queue is checked in its source.
+  console.log('\ntelegram turns use the user lane (source invariants)');
+  {
+    const source = readFileSync(join(import.meta.dirname, '..', 'src/lib/telegram/message.ts'), 'utf8');
+    const entry = source.slice(source.indexOf('export async function executeTurn'), source.indexOf('async function runTurn'));
+    const body = source.slice(source.indexOf('async function runTurn'));
+    eq('executeTurn runs the turn on the user lane',
+      /await enqueueForTurn\(key, \(\) => runTurn\(.*\), 'user'\)/.test(entry), true);
+    eq('history is loaded inside the queued turn, not before it',
+      [entry.includes('getConversationHistory'), body.includes('getConversationHistory')], [false, true]);
+    eq('every transcript write in the turn is awaited',
+      [(body.match(/addMessage\(/g) ?? []).length, (body.match(/await addMessage\(/g) ?? []).length], [3, 3]);
+    const inbound = source.slice(source.indexOf('async function handleInbound'), source.indexOf('export async function executeTurn'));
+    eq('a guidance answer is handled before anything is queued',
+      inbound.indexOf('resolveUserInput(') > 0 && inbound.indexOf('resolveUserInput(') < inbound.indexOf('executeTurn('), true);
   }
 
   console.log('\nthe returned promise');
