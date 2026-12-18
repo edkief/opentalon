@@ -18,6 +18,7 @@ import { resolveModelList, parseModelString, resolveAuxModel } from './model-res
 import type { ResolvedModel } from './model-resolver';
 import { todoManager } from './todo-manager';
 import { buildVolatileSystem, makeVolatileRefresh } from './volatile-system';
+import { createTurnDeliveries, truncateSpecialistResult } from './turn-deliveries';
 import { SPECIALIST_RESULT_CONTRACT } from './result-contract';
 import { listSkills } from '../tools';
 import { db } from '../db';
@@ -85,27 +86,6 @@ function classifyError(err: unknown): { message: string; tag?: string; skipSameP
     }
   }
   return { message, skipSameProvider: false };
-}
-
-/**
- * Truncates a specialist's result text for merging into the parent's
- * response, but keeps a trailing "## Result" section (the summary +
- * produced-file-paths contract specialists are instructed to end with —
- * see the "## Result Contract" guidance in specialist.ts) fully intact.
- * Without this, the char cap could truncate mid-way through exactly the
- * artifact paths/summary the supervisor needs, with no signal beyond "...".
- * Falls back to plain truncation when no "## Result" section is present.
- */
-function truncateSpecialistResult(text: string, maxChars: number): string {
-  const marker = '## Result';
-  const idx = text.lastIndexOf(marker);
-  if (idx === -1) {
-    return text.length > maxChars ? text.slice(0, maxChars) + '...[truncated]' : text;
-  }
-  const body = text.slice(0, idx);
-  const resultSection = text.slice(idx);
-  if (body.length <= maxChars) return text;
-  return `${body.slice(0, maxChars)}...[truncated]\n\n${resultSection}`;
 }
 
 function normalizeReasoning(rawReasoning: unknown): string | undefined {
@@ -207,7 +187,7 @@ export class LLMExecutor {
       stableParts.push(`
 
 ## Task execution
-For quick tasks (single tool call, simple questions), respond directly. For multi-step or long-running tasks, prefer spawning a background specialist via spawn_specialist with background: true and immediately reply with a brief acknowledgement — this frees you to handle new messages while the task runs. For multi-step tasks you handle directly, use todo_create to set a goal and task list before starting work, then call todo_update to mark items done as you progress.
+For quick tasks (single tool call, simple questions), respond directly. For multi-step or long-running tasks, prefer spawning a background specialist via spawn_specialist with background: true and immediately reply with a brief acknowledgement — this frees you to handle new messages while the task runs. Once you have delegated a piece of work, do not also do it yourself: if the specialist finishes while you are still working, its result is delivered to you in this turn; otherwise you are re-invoked with it after you reply. For multi-step tasks you handle directly, use todo_create to set a goal and task list before starting work, then call todo_update to mark items done as you progress.
 
 Todo lists are per-task, not permanent: a leftover list is cleared at the next user message once it is fully done, or once it has gone untouched for ~30 minutes with no background specialists running (a recently-updated list survives, so pausing mid-task to ask the user something is safe). If you delegate a todo item to a background specialist, link it by calling todo_update with waiting_on_job_id set to the job ID returned by spawn_specialist — the item then shows as delegated (in progress, not dropped), and when the specialist completes you will be re-invoked with the list so you can mark it done and continue the remaining items. Ending your turn with pending items that are delegated to running background jobs is normal and correct — reply to the user and stop.`);
       stableParts.push(`
@@ -732,6 +712,17 @@ You are running as a background specialist. When you need multiple sub-tasks don
       specialistId: statelessSpecialist ? specialistId : undefined,
     });
 
+    // A supervisor turn gets the result of each background specialist it spawned
+    // as soon as that job finishes, at the next step (#101). Delivered jobs leave
+    // `turnJobIds`, so the caller only sends the rest to a synthesis turn.
+    // Specialists wait on their own children with await_specialists instead.
+    const deliveries = turnJobIds && !specialistId
+      ? createTurnDeliveries(turnJobIds, {
+          resultCap: cfg.specialistResultTruncateChars ?? 3000,
+          logLabel: `turn ${turnId}`,
+        })
+      : undefined;
+
     // ── #19 part 2: deferred / on-demand tool loading (opt-in) ──────────────
     // When enabled, only a small core plus the search_tools/load_tools meta-
     // tools are exposed to the model; the rest are withheld via a per-step
@@ -769,12 +760,17 @@ You are running as a background specialist. When you need multiple sub-tasks don
           stopWhen: turnCancel
             ? [stepCountIs(maxSteps), () => turnCancel.shouldStop()]
             : stepCountIs(maxSteps),
-          prepareStep: async ({ messages }: { messages: ModelMessage[] }) => ({
-            ...(deferredActive
-              ? { activeTools: [...deferredActive] as (keyof typeof effectiveTools)[] }
-              : {}),
-            ...(await refreshVolatile(messages).then((m) => (m ? { messages: m } : {}))),
-          }),
+          prepareStep: async ({ messages }: { messages: ModelMessage[] }) => {
+            const refreshed = (await refreshVolatile(messages)) ?? messages;
+            const withResults = deliveries ? await deliveries.apply(refreshed) : undefined;
+            const next = withResults ?? refreshed;
+            return {
+              ...(deferredActive
+                ? { activeTools: [...deferredActive] as (keyof typeof effectiveTools)[] }
+                : {}),
+              ...(next !== messages ? { messages: next } : {}),
+            };
+          },
         }
       : {};
 

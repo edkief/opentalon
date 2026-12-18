@@ -39,6 +39,7 @@
     "test:mcp-reconnect": "tsx scripts/test-mcp-reconnect.ts",
     "test:deferred-tools": "tsx scripts/test-deferred-tools.ts",
     "test:todo-loop": "tsx scripts/test-todo-loop.ts",
+    "test:turn-deliveries": "tsx scripts/test-turn-deliveries.ts",
     "test:tool-loop-breaker": "tsx scripts/test-tool-loop-breaker.ts",
     "test:turn-data": "tsx scripts/test-turn-data.ts",
     "test:turn-data-db": "tsx --env-file-if-exists .env scripts/test-turn-data-db.ts",

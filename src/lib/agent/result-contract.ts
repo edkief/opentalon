@@ -1,7 +1,7 @@
 /**
  * The closing section of every specialist's system prompt, native or harness-backed (#68).
  * Kept on its own, free of runtime imports, so both prompts share one text and the
- * "## Result" marker `truncateSpecialistResult` (llm-executor.ts) keeps intact can't drift.
+ * "## Result" marker `truncateSpecialistResult` (turn-deliveries.ts) keeps intact can't drift.
  */
 export const SPECIALIST_RESULT_CONTRACT: readonly string[] = [
   '## Result Contract',
