@@ -7,7 +7,8 @@ import { extractUsage } from './usage';
 import { runStreamedGeneration } from './streamed-step';
 import { wrapModelWithToolCompression } from './middleware';
 import { configManager } from '../config';
-import { cancellationRegistry } from './cancellation';
+import { cancellationRegistry, turnCancellation } from './cancellation';
+import { awaitTurnJobs } from './supervisor-await';
 import { SPECIALIST_RESULT_CONTRACT } from './result-contract';
 import { executorOf, isHarnessAgent, runHarnessSpecialist, specialistTimeoutFor } from './harness-run';
 import { schedulerService } from '../scheduler';
@@ -788,21 +789,28 @@ export function createSpecialistTools(
       }, specialistId);
 
       turnJobIds?.add(specialistId);
+      spawnedHere.add(specialistId);
 
       await schedulerService.scheduleOnce(specialistId, chatId, enrichedDescription, 0, { specialistId, threadId: threadId ?? chatId, agentId: targetAgentId, spawningAgentId, parentSpecialistId: currentSpecialistId, turnId, specialistToolNames: input.tools, contextSnapshot: input.context_snapshot });
 
       return JSON.stringify({
         jobId: specialistId,
         status: 'started',
-        message: `Specialist is running in the background (ID: ${specialistId}). I'll deliver the results when it completes.`,
+        message: turnJobIds
+          ? `Specialist is running in the background (ID: ${specialistId}). Its result is delivered to you when it completes; ` +
+            `call await_specialists with this ID if you need it before you continue.`
+          : `Specialist is running in the background (ID: ${specialistId}). I'll deliver the results when it completes.`,
       });
     },
   });
 
   if (!isInsideBackgroundTask) {
-    // User-facing agents don't get await_specialists — they use the pg-boss
-    // fire-and-forget pattern where results are delivered via Telegram message.
-    return { spawn_specialist };
+    // A supervisor turn. Without a turn job set (no channel to deliver to) it
+    // only fires and forgets. With one, it may also wait on what it spawned
+    // (#103): its specialists run as pg-boss jobs in their own slots, never on
+    // the lane this turn holds, so waiting can't deadlock.
+    if (!turnJobIds) return { spawn_specialist };
+    return { spawn_specialist, await_specialists: createSupervisorAwait(turnJobIds, spawnedHere, parentSessionId) };
   }
 
   const await_specialists = tool({
@@ -860,6 +868,52 @@ export function createSpecialistTools(
   });
 
   return { spawn_specialist, await_specialists };
+}
+
+/** How long one supervisor wait may block when `llm.supervisorAwaitMaxMs` is unset. */
+export const DEFAULT_SUPERVISOR_AWAIT_MAX_MS = 600_000;
+
+/**
+ * The supervisor's await_specialists (#103). Waits on the turn's pg-boss jobs,
+ * bounded by `llm.supervisorAwaitMaxMs`, and ends early on `/cancel`: graceful
+ * through the turn's cancel request (the SDK only stops at a step boundary),
+ * force through the tool's abort signal. See supervisor-await.ts.
+ */
+function createSupervisorAwait(turnJobIds: Set<string>, spawnedThisTurn: ReadonlySet<string>, chatId?: string) {
+  return tool({
+    description:
+      'Wait for background specialists you spawned in this turn and get their results. ' +
+      'Use it only when you need a result to continue this turn (for example to act on it); otherwise reply ' +
+      'and let the result arrive on its own. The chat waits while you do, so keep it short: pass ' +
+      'timeout_seconds when you expect the job to be quick. If it returns "Still running", the job keeps ' +
+      'going and its result comes later; reply rather than doing its work yourself. Results are a JSON array ' +
+      'with id, status and result for each job.',
+    inputSchema: z.object({
+      job_ids: z.array(z.string()).min(1).describe('Job IDs returned by spawn_specialist in this turn'),
+      timeout_seconds: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe('Longest to wait, in seconds. Capped by the configured maximum (default 10 minutes).'),
+    }),
+    execute: async (input: { job_ids: string[]; timeout_seconds?: number }, options?: { abortSignal?: AbortSignal }) => {
+      const llm = configManager.get().llm;
+      const maxMs = llm?.supervisorAwaitMaxMs ?? DEFAULT_SUPERVISOR_AWAIT_MAX_MS;
+      const timeoutMs = input.timeout_seconds ? Math.min(input.timeout_seconds * 1000, maxMs) : maxMs;
+      return awaitTurnJobs({
+        jobIds: input.job_ids,
+        spawnedThisTurn,
+        turnJobIds,
+        timeoutMs,
+        waitForJobs: (ids, ms, opts) => schedulerService.waitForJobs(ids, ms, opts),
+        shouldStop: chatId ? () => !!turnCancellation.requested(chatId) : undefined,
+        signal: options?.abortSignal,
+        resultCap: llm?.specialistResultTruncateChars ?? 3000,
+        nudge: RECALL_WRITE_NUDGE,
+      });
+    },
+  });
 }
 
 /**

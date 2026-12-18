@@ -14,6 +14,8 @@ export const WORKFLOW_RESUME_QUEUE = 'workflow-resume';
 
 export const TASK_QUEUE_PREFIX = 'task-';
 export const ONE_OFF_QUEUE = 'once-off-tasks';
+/** pg-boss worker concurrency of ONE_OFF_QUEUE; its handler returns at once (see initialize). */
+const ONE_OFF_WORKER_CONCURRENCY = 2;
 const SCHEDULER_REQUEST_QUEUE = 'scheduler-requests';
 const DISABLED_TASKS_QUEUE = 'scheduler-disabled';
 
@@ -219,13 +221,22 @@ class SchedulerService {
    * Returns a map of jobId -> the job row (undefined if it never resolved
    * within timeoutMs, e.g. deleted or genuinely still running).
    */
-  async waitForJobs(ids: string[], timeoutMs = 120_000): Promise<Map<string, AppJob | undefined>> {
+  async waitForJobs(
+    ids: string[],
+    timeoutMs = 120_000,
+    opts: {
+      /** Ends the wait early, e.g. a force `/cancel` of the waiting turn. */
+      signal?: AbortSignal;
+      /** Polled about every 500 ms; true ends the wait early (a graceful `/cancel`). */
+      shouldStop?: () => boolean;
+    } = {},
+  ): Promise<Map<string, AppJob | undefined>> {
     const results = new Map<string, AppJob | undefined>();
     const pending = new Set(ids);
     if (pending.size === 0) return results;
 
     const isTerminal = (job: AppJob | undefined): boolean =>
-      !!job && (job.status === 'completed' || job.status === 'failed' || job.status === 'max_steps_reached');
+      !!job && (job.status === 'completed' || job.status === 'failed' || job.status === 'timed_out' || job.status === 'max_steps_reached');
 
     // Fast path: some/all may already be terminal before we start listening.
     await Promise.all(
@@ -237,7 +248,7 @@ class SchedulerService {
         }
       }),
     );
-    if (pending.size === 0) return results;
+    if (pending.size === 0 || opts.signal?.aborted || opts.shouldStop?.()) return results;
 
     return new Promise((resolve) => {
       let settled = false;
@@ -248,6 +259,8 @@ class SchedulerService {
         settled = true;
         clearInterval(fallbackTimer);
         clearTimeout(deadlineTimer);
+        if (stopTimer) clearInterval(stopTimer);
+        opts.signal?.removeEventListener('abort', finish);
         listenSub?.unlisten().catch(() => {});
         resolve(results);
       };
@@ -267,7 +280,9 @@ class SchedulerService {
           void checkOne(payload);
         })
         .then((sub) => {
-          listenSub = sub;
+          // Finished before LISTEN attached: release it now, or it leaks.
+          if (settled) sub.unlisten().catch(() => {});
+          else listenSub = sub;
         })
         .catch((err) => {
           console.error('[Scheduler] waitForJobs: failed to LISTEN, relying on fallback poll:', err);
@@ -280,6 +295,10 @@ class SchedulerService {
       }, 5_000);
 
       const deadlineTimer = setTimeout(finish, timeoutMs);
+      const stopTimer = opts.shouldStop
+        ? setInterval(() => { if (opts.shouldStop!()) finish(); }, 500)
+        : undefined;
+      opts.signal?.addEventListener('abort', finish, { once: true });
     });
   }
 
@@ -307,9 +326,10 @@ class SchedulerService {
     // Initial sync of all existing task:* schedules
     await this.syncWorkers();
 
-    // Ensure one-off queue worker is registered with configured concurrency (min 2)
-    const maxConcurrent = Math.max(2, configManager.get().llm?.maxConcurrentSpecialists ?? 2);
-    await this.registerWorker(ONE_OFF_QUEUE, runFn, maxConcurrent);
+    // The one-off handler only hands each job off (a specialist to its slot, any
+    // other run to its chat lane) and returns, so this is not a concurrency cap:
+    // llm.maxConcurrentSpecialists applies in concurrency/specialist-slots.ts (#103).
+    await this.registerWorker(ONE_OFF_QUEUE, runFn, ONE_OFF_WORKER_CONCURRENCY);
 
     // Register workflow orchestration queues
     await this.initWorkflowQueues();
