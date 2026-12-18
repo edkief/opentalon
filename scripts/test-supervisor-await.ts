@@ -151,14 +151,13 @@ function instantWait(rows: Record<string, DeliverableJob>): { wait: Waiter; call
 
 /** A wait that only ends through its stop probe or abort signal, like the real one at a cancel. */
 const blockingWait: Waiter = (_ids, _ms, opts) => new Promise((resolve) => {
-  let t: ReturnType<typeof setInterval> | undefined;
-  const done = () => {
-    if (t) clearInterval(t);
+  if (opts.signal?.aborted) return resolve(new Map());
+  const timer = setInterval(() => { if (opts.shouldStop?.()) done(); }, 5);
+  function done() {
+    clearInterval(timer);
     resolve(new Map());
-  };
-  if (opts.signal?.aborted) return done();
+  }
   opts.signal?.addEventListener('abort', done, { once: true });
-  t = setInterval(() => { if (opts.shouldStop?.()) done(); }, 5);
 });
 
 const parse = (out: string) => JSON.parse(out.slice(out.indexOf('['), out.lastIndexOf(']') + 1)) as Array<{ id: string; status: string; result: string }>;
