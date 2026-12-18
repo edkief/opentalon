@@ -194,6 +194,8 @@ export function createLoopBreaker(settings = resolveLoopBreakerSettings()): Loop
  */
 const POLLING_TOOLS: Record<string, string> = {
   wait_for: 'Still running',
+  // The supervisor's await_specialists on timeout (#103), see supervisor-await.ts.
+  await_specialists: 'Still running',
 };
 
 function isPendingPoll(toolName: string, output: unknown): boolean {

@@ -221,13 +221,22 @@ class SchedulerService {
    * Returns a map of jobId -> the job row (undefined if it never resolved
    * within timeoutMs, e.g. deleted or genuinely still running).
    */
-  async waitForJobs(ids: string[], timeoutMs = 120_000): Promise<Map<string, AppJob | undefined>> {
+  async waitForJobs(
+    ids: string[],
+    timeoutMs = 120_000,
+    opts: {
+      /** Ends the wait early, e.g. a force `/cancel` of the waiting turn. */
+      signal?: AbortSignal;
+      /** Polled about every 500 ms; true ends the wait early (a graceful `/cancel`). */
+      shouldStop?: () => boolean;
+    } = {},
+  ): Promise<Map<string, AppJob | undefined>> {
     const results = new Map<string, AppJob | undefined>();
     const pending = new Set(ids);
     if (pending.size === 0) return results;
 
     const isTerminal = (job: AppJob | undefined): boolean =>
-      !!job && (job.status === 'completed' || job.status === 'failed' || job.status === 'max_steps_reached');
+      !!job && (job.status === 'completed' || job.status === 'failed' || job.status === 'timed_out' || job.status === 'max_steps_reached');
 
     // Fast path: some/all may already be terminal before we start listening.
     await Promise.all(
@@ -239,7 +248,7 @@ class SchedulerService {
         }
       }),
     );
-    if (pending.size === 0) return results;
+    if (pending.size === 0 || opts.signal?.aborted || opts.shouldStop?.()) return results;
 
     return new Promise((resolve) => {
       let settled = false;
@@ -250,6 +259,8 @@ class SchedulerService {
         settled = true;
         clearInterval(fallbackTimer);
         clearTimeout(deadlineTimer);
+        if (stopTimer) clearInterval(stopTimer);
+        opts.signal?.removeEventListener('abort', finish);
         listenSub?.unlisten().catch(() => {});
         resolve(results);
       };
@@ -269,7 +280,9 @@ class SchedulerService {
           void checkOne(payload);
         })
         .then((sub) => {
-          listenSub = sub;
+          // Finished before LISTEN attached: release it now, or it leaks.
+          if (settled) sub.unlisten().catch(() => {});
+          else listenSub = sub;
         })
         .catch((err) => {
           console.error('[Scheduler] waitForJobs: failed to LISTEN, relying on fallback poll:', err);
@@ -282,6 +295,10 @@ class SchedulerService {
       }, 5_000);
 
       const deadlineTimer = setTimeout(finish, timeoutMs);
+      const stopTimer = opts.shouldStop
+        ? setInterval(() => { if (opts.shouldStop!()) finish(); }, 500)
+        : undefined;
+      opts.signal?.addEventListener('abort', finish, { once: true });
     });
   }
 
