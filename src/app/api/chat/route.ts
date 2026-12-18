@@ -8,6 +8,7 @@ import { extractUsage } from '@/lib/agent/usage';
 import { getBuiltInTools, getRegisteredTools, getWorkspaceDir, getSkillsSummary } from '@/lib/tools';
 import { applyAgentToolFilter } from '@/lib/tools/apply-agent-filter';
 import { createSpecialistTools } from '@/lib/agent/specialist';
+import { dispatchTurnSpecialists } from '@/lib/agent/specialist-batch';
 import { resolveApproval } from '@/lib/agent/hitl';
 import { agentRegistry } from '@/lib/soul';
 import { configManager } from '@/lib/config';
@@ -63,6 +64,9 @@ async function buildWebTools(chatId: string, threadId: string, agentId: string, 
 }
 
 export async function POST(req: NextRequest) {
+  // Set once the turn has a job set; run in the `finally`, after the reply is
+  // stored, so a synthesis turn finds the answer in the transcript (#101).
+  let dispatchJobs: (() => Promise<void>) | undefined;
   try {
     const body = await req.json();
     const { message, context, chatId: rawChatId, agentId: rawAgentId, threadId: rawThreadId } = body as {
@@ -121,6 +125,9 @@ export async function POST(req: NextRequest) {
     }
 
     const turnJobIds = new Set<string>();
+    const turnAgentId = agentId;
+    const turnRequest = turnText;
+    dispatchJobs = () => dispatchTurnSpecialists({ chatId, agentId: turnAgentId, turnJobIds, originalRequest: turnRequest });
     // One turn id groups the user message, intermediate steps, the reply, and
     // any specialists spawned along the way. Generated before tool building so
     // spawn_specialist can stamp it onto specialist runs.
@@ -178,6 +185,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Configuration invalid', detail: msg }, { status: 503 });
     }
     return NextResponse.json({ error: 'Failed to generate response' }, { status: 500 });
+  } finally {
+    await dispatchJobs?.();
   }
 }
 

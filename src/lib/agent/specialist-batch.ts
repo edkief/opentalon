@@ -51,6 +51,31 @@ export async function registerSpecialistBatch(options: {
 }
 
 /**
+ * Sends the background jobs a supervisor turn still owes a result for to a
+ * synthesis turn. Call it once the turn's reply is stored (#101): synthesis
+ * reads the transcript, and a turn that started before the reply landed would
+ * see the question unanswered and answer it again. Also call it on a turn's
+ * error exits, or the jobs' results are never delivered.
+ *
+ * `turnJobIds` is the set passed to llmExecutor.chat(); jobs already delivered
+ * into the running turn have been removed from it. Never throws.
+ */
+export async function dispatchTurnSpecialists(options: {
+  chatId: string;
+  agentId?: string;
+  turnJobIds: ReadonlySet<string> | undefined;
+  originalRequest: string;
+}): Promise<void> {
+  const { chatId, agentId, turnJobIds, originalRequest } = options;
+  if (!turnJobIds || turnJobIds.size === 0) return;
+  try {
+    await registerSpecialistBatch({ chatId, agentId, jobIds: [...turnJobIds], originalRequest });
+  } catch (err) {
+    console.error('[SpecialistBatch] Could not register the turn\'s background jobs:', err);
+  }
+}
+
+/**
  * Called when a specialist job completes. Re-reads the job to get its batchId,
  * then tries to dispatch the batch if all members are terminal.
  * Safe to call multiple times (CAS guard prevents double delivery).

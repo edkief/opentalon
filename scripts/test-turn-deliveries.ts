@@ -176,6 +176,37 @@ async function main(): Promise<void> {
     ok('the supervisor prompt says not to redo delegated work', src.includes('do not also do it yourself'));
   }
 
+  console.log('\n[7] Synthesis is dispatched only after the reply is stored (source)');
+  {
+    const executor = read('src/lib/agent/llm-executor.ts');
+    ok('the executor no longer registers the batch itself', !executor.includes('registerSpecialistBatch'));
+
+    // Each channel: the reply write is awaited, and the dispatch comes after it,
+    // in a finally so error exits still hand the jobs over.
+    const channels: Array<[string, RegExp]> = [
+      ['telegram', /await addMessage\(chatId, threadId, messageId, 'assistant'[\s\S]*\} finally \{[\s\S]*await dispatchTurnSpecialists\(\{ chatId, agentId: activeAgent, turnJobIds/],
+      ['web', /await addMessage\(chatId, threadId, 0, 'assistant'[\s\S]*\} finally \{\n\s*await dispatchJobs\?\.\(\);/],
+      ['email', /await addMessage\(chatId, threadId, 0, 'assistant'[\s\S]*\} finally \{\n\s*await dispatchTurnSpecialists\(/],
+      ['embed', /await addMessage\(\n\s*chatId,\n\s*threadId,\n\s*0,\n\s*'assistant'[\s\S]*\} finally \{\n\s*await dispatchTurnSpecialists\(/],
+      ['resumed turn', /await addMessage\(\n\s*chatId,\n\s*threadId,\n\s*messageId,\n\s*'assistant'[\s\S]*\} finally \{\n\s*await dispatchTurnSpecialists\(/],
+    ];
+    const files: Record<string, string> = {
+      telegram: 'src/lib/telegram/message.ts',
+      web: 'src/app/api/chat/route.ts',
+      email: 'src/lib/email/process-inbound.ts',
+      embed: 'src/lib/embed/process-message.ts',
+      'resumed turn': 'src/lib/telegram/resume-turn.ts',
+    };
+    for (const [name, pattern] of channels) {
+      ok(`${name}: dispatch follows the awaited reply write`, pattern.test(read(files[name])));
+    }
+    const web = read(files.web);
+    ok('web: the dispatch closure is built from the turn set', /dispatchJobs = \(\) => dispatchTurnSpecialists\(\{ chatId, agentId: turnAgentId, turnJobIds/.test(web));
+    const resumed = read(files['resumed turn']);
+    ok('resumed turn: spawned jobs are collected', resumed.includes('createSpecialistTools(0, allTools, chatId, agentId, undefined, turnJobIds,'));
+    ok('resumed turn: the executor gets the set', /\n\s*turnJobIds,\n\s*turnId,\n\s*userInitiated: true,\n\s*resumeMessages,/.test(resumed));
+  }
+
   if (failed > 0) {
     console.error(`\n${failed} check(s) failed`);
     process.exit(1);

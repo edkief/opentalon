@@ -11,6 +11,7 @@ import { isChatText } from '../agent/types';
 import type { Message, MessageImage } from '../agent/types';
 import { buildTurnParts } from '../agent/turn-parts';
 import { extractUsage } from '../agent/usage';
+import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 import { escapeHtml } from './format';
 import { replyChunked } from './send';
 import { isTelegramConnectionError, logTelegramDeliveryFailure } from './errors';
@@ -263,8 +264,10 @@ async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Pr
     ctx.replyWithChatAction('typing').catch(() => {});
   }, 4000);
 
+  // Jobs this turn spawns; the ones not delivered into it go to synthesis in
+  // the `finally`, after the reply is stored (#101).
+  const turnJobIds = new Set<string>();
   try {
-    const turnJobIds = new Set<string>();
     const [tools, history, skillsSummary] = await Promise.all([
       buildTools(ctx, chatId, scope, turnJobIds, turnId, activeAgent),
       getConversationHistory(chatId, activeAgent, 20),
@@ -377,6 +380,10 @@ async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Pr
     }
   } finally {
     clearInterval(typingInterval);
+    // After the awaited reply write above: synthesis reads the transcript and
+    // must find this turn's answer in it. Also runs on error exits, so a
+    // finished job's result is never dropped.
+    await dispatchTurnSpecialists({ chatId, agentId: activeAgent, turnJobIds, originalRequest: userContent });
     // Turn finished (delivered or errored out) — drop its recovery record so it
     // is not re-run on the next restart. Only a hard crash skips this.
     // The write is awaited first so a fast turn can't clear it before it lands.

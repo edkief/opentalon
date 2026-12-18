@@ -35,6 +35,7 @@ import { deliverToEmbedChat } from './send';
 import { buildEmbedTools, resolveEmbedAgent } from './tools';
 import { renderContextBlock, type EmbedResourceContext } from './context';
 import { getEmbedConfig, type ResolvedEmbedClient } from './config';
+import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 
 export interface EmbedTurnRequest {
   chatId: string;
@@ -140,7 +141,9 @@ async function runEmbedTurn(req: EmbedTurnRequest): Promise<void> {
     await sendToChat(chatId, replyText, 'markdown');
     console.log(`[embed] Replied on ${chatId} (turn ${turnId})`);
 
-    addMessage(
+    // Awaited: synthesis for this turn's background jobs (below) reads the
+    // transcript and must find this answer in it (#101).
+    await addMessage(
       chatId,
       threadId,
       0,
@@ -166,5 +169,7 @@ async function runEmbedTurn(req: EmbedTurnRequest): Promise<void> {
       role: 'system',
       turnId,
     }).catch(() => {});
+  } finally {
+    await dispatchTurnSpecialists({ chatId, agentId, turnJobIds, originalRequest: message });
   }
 }

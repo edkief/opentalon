@@ -27,7 +27,6 @@ import { ne, inArray } from 'drizzle-orm';
 import { cancellationRegistry, turnCancellation } from './cancellation';
 import { getRunningJobsForChat } from '../db/jobs';
 import { makeReplaceFinalResponseTool } from '../tools/finalise';
-import { registerSpecialistBatch } from './specialist-batch';
 import { schedulerService } from '../scheduler';
 import { buildAttributionReport, countTokensAnthropic, formatAttributionTable } from './context-attribution';
 import { logger } from '../telemetry';
@@ -325,7 +324,9 @@ You are running as a background specialist. When you need multiple sub-tasks don
    * Build the final response text by appending completed specialist results.
    * Called after generateText completes (both primary and fallback paths).
    * Only awaits background specialists when running as a background specialist
-   * (specialistId is set) — the main user-facing agent returns immediately.
+   * (specialistId is set). A supervisor turn returns at once: the caller sends
+   * the jobs still left in `turnJobIds` to a synthesis turn with
+   * dispatchTurnSpecialists, after it has stored the reply (#101).
    */
   private async finalizeResponseWithSpecialists(
     baseText: string,
@@ -333,24 +334,12 @@ You are running as a background specialist. When you need multiple sub-tasks don
     showThinking = false,
     turnJobIds?: Set<string>,
     isBackgroundSpecialist = false,
-    agentId?: string,
-    originalRequest?: string,
   ): Promise<string> {
     if (isBackgroundSpecialist) {
       if (!chatId || !turnJobIds || turnJobIds.size === 0) return showThinking ? baseText : stripThinkingTokens(baseText);
       const specialistResults = await this.awaitPendingSpecialists(turnJobIds);
       const stripped = showThinking ? baseText : stripThinkingTokens(baseText);
       return stripped + specialistResults;
-    }
-
-    // Main agent: register a batch so completions are grouped and tied back to this request.
-    if (chatId && turnJobIds && turnJobIds.size > 0) {
-      registerSpecialistBatch({
-        chatId,
-        agentId,
-        jobIds: [...turnJobIds],
-        originalRequest: originalRequest ?? '',
-      }).catch((err) => console.error('[LLMExecutor] registerSpecialistBatch failed', err));
     }
 
     return showThinking ? baseText : stripThinkingTokens(baseText);
@@ -493,7 +482,6 @@ You are running as a background specialist. When you need multiple sub-tasks don
     const stepIdBase = turnId ?? specialistId ?? orchestrationRunId ?? chatId ?? 'web';
     const makeStepId = (phase: string, n: number) => `${stepIdBase}:${phase}:${n}`;
     const maybeStrip = (text: string) => (showThinking ? text : stripThinkingTokens(text));
-    const originalRequest = [...messages].reverse().find((m) => m.role === 'user')?.content as string | undefined;
 
     // Register an AbortController for this specialist so the cancellation API can
     // interrupt the LLM mid-generation. Only register if the caller hasn't already
@@ -1042,7 +1030,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         // report through the normal background-job channel).
         const finalSummary = cancelledGracefully
           ? summary
-          : await this.finalizeResponseWithSpecialists(summary, chatId, showThinking, turnJobIds, !!specialistId, agentId, originalRequest);
+          : await this.finalizeResponseWithSpecialists(summary, chatId, showThinking, turnJobIds, !!specialistId);
         return { type: 'text', text: finalSummary, result, provider: resolved.modelString, hitMaxSteps: !cancelledGracefully, maxStepsUsed: maxSteps, turnId, responseMessages: result.response?.messages, cancelled: cancelledGracefully };
       }
 
@@ -1051,7 +1039,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         console.log(`[LLMExecutor] Output token limit reached. Partial text length: ${result.text.length}`);
         const partialText = result.text || result.steps.map((s) => s.text).filter(Boolean).join('\n\n');
         const notice = `⚠️ Response truncated: the output token limit was reached. Consider increasing llm.maxTokens in config.yaml.\n\n${maybeStrip(partialText)}`;
-        const finalNotice = await this.finalizeResponseWithSpecialists(notice, chatId, showThinking, turnJobIds, !!specialistId, agentId, originalRequest);
+        const finalNotice = await this.finalizeResponseWithSpecialists(notice, chatId, showThinking, turnJobIds, !!specialistId);
         return { type: 'text', text: finalNotice, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages };
       }
 
@@ -1296,7 +1284,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         }
       }
 
-      const finalText = await this.finalizeResponseWithSpecialists(cleanText, chatId, showThinking, turnJobIds, !!specialistId, agentId, originalRequest);
+      const finalText = await this.finalizeResponseWithSpecialists(cleanText, chatId, showThinking, turnJobIds, !!specialistId);
       return { type: 'text', text: finalText, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages };
     };
 
