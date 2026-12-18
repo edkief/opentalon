@@ -15,6 +15,8 @@ import {
   truncateSpecialistResult,
   type DeliverableJob,
 } from '../src/lib/agent/turn-deliveries';
+import { NO_REPLY, isNoReply } from '../src/lib/agent/no-reply';
+import { buildSynthesisPrompt } from '../src/lib/agent/synthesis-prompt';
 
 const ROOT = path.resolve(__dirname, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -205,6 +207,39 @@ async function main(): Promise<void> {
     const resumed = read(files['resumed turn']);
     ok('resumed turn: spawned jobs are collected', resumed.includes('createSpecialistTools(0, allTools, chatId, agentId, undefined, turnJobIds,'));
     ok('resumed turn: the executor gets the set', /\n\s*turnJobIds,\n\s*turnId,\n\s*userInitiated: true,\n\s*resumeMessages,/.test(resumed));
+  }
+
+  console.log('\n[8] Synthesis is bounded and may stay silent');
+  {
+    ok('the bare sentinel is silent', isNoReply(NO_REPLY));
+    ok('wrapping models add is tolerated', isNoReply('  `NO_REPLY`  ') && isNoReply('**NO_REPLY**') && isNoReply('NO_REPLY.\n'));
+    ok('a reply that says more is a real reply', !isNoReply('NO_REPLY, but one more thing: the score changed'));
+    ok('lower case is a real reply', !isNoReply('no_reply'));
+    ok('empty is not the sentinel', !isNoReply('') && !isNoReply(undefined));
+
+    const prompt = buildSynthesisPrompt({
+      originalRequest: 'did we detect the cheating?',
+      members: [{ id: 'job1', status: 'completed', taskDescription: 'Investigate gaps\ncontext', result: 'finding', errorMessage: null }],
+      todoSection: '\n\nTODO SECTION',
+      maxSteps: 7,
+    });
+    ok('the prompt carries the request and the result', prompt.includes('did we detect the cheating?') && prompt.includes('finding'));
+    ok('it points at the earlier reply', prompt.includes('latest assistant message'));
+    ok('it offers the sentinel', prompt.includes(`reply with exactly ${NO_REPLY} and nothing else`));
+    ok('it asks for only what is new', prompt.includes('only what is new or corrected'));
+    ok('it says not to redo the investigation', prompt.includes('do not redo the investigation'));
+    ok('it states the step budget', prompt.includes('at most 7 steps'));
+    ok('the todo section is kept, at the end', prompt.endsWith('TODO SECTION'));
+
+    const batch = read('src/lib/agent/specialist-batch.ts');
+    ok('dispatch uses the prompt builder', batch.includes('buildSynthesisPrompt({ originalRequest: batch.originalRequest, members, todoSection, maxSteps })'));
+    ok('dispatch passes the step cap', /synthesis: true,[\s\S]{0,200}maxSteps,\n/.test(batch));
+    ok('the cap defaults to 10', batch.includes('DEFAULT_SYNTHESIS_MAX_STEPS = 10') && batch.includes('llm?.synthesisMaxSteps ?? DEFAULT_SYNTHESIS_MAX_STEPS'));
+    ok('the config schema has the key', read('src/lib/config/schema.ts').includes('synthesisMaxSteps: z.number().int().min(1).max(200)'));
+
+    const task = read('src/lib/telegram/scheduled-task.ts');
+    ok('a silent synthesis turn skips the post', /if \(isSynthesisTurn && isNoReply\(replyText\)\) \{[\s\S]{0,400}\} else \{\n\s*await sendToChat\(chatId, isHeartbeat/.test(task));
+    ok('the run is still stored in history', /\/\/ Persist result to conversation history\.[\s\S]{0,300}addMessage\(chatId, threadId, 0, 'assistant', replyText/.test(task));
   }
 
   if (failed > 0) {

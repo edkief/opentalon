@@ -27,6 +27,7 @@ import { agentRegistry } from '../soul';
 import type { SoulConfig } from '../soul';
 import { IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS } from './format';
 import { enqueueForChat } from './state';
+import { isNoReply } from '../agent/no-reply';
 import { sendToChat, getBot } from './send';
 import { buildResumeHistory, buildResumeTaskMessage, stepLimitKeyboard, stepLimitNotice } from './scheduled-resume';
 
@@ -502,11 +503,18 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           });
         }
 
-        await sendToChat(chatId, isHeartbeat
-          ? `💓 **Heartbeat**\n\n${replyText}`
-          : isSynthesisTurn
-            ? replyText
-            : `⏰ **Scheduled task complete**\n\n${replyText}`);
+        if (isSynthesisTurn && isNoReply(replyText)) {
+          // The spawning turn's reply already covered these results (#101):
+          // post nothing. The run is still stored below, so history and the
+          // dashboard show it.
+          console.log(`[runScheduledTask] Synthesis turn for chat ${chatId} had nothing new; no reply sent.`);
+        } else {
+          await sendToChat(chatId, isHeartbeat
+            ? `💓 **Heartbeat**\n\n${replyText}`
+            : isSynthesisTurn
+              ? replyText
+              : `⏰ **Scheduled task complete**\n\n${replyText}`);
+        }
       }
     }
 
