@@ -31,10 +31,12 @@
  * ## Lanes
  *
  * Each conversation has two independent chains (see {@link TurnLane}). Work in
- * one lane never waits for the other: a background specialist holds the
+ * one lane never waits for the other: a scheduled or synthesis turn holds the
  * `default` lane for its whole run, and a person's next message must not wait
- * for that. What must serialize is the `user` lane: two user turns over one
- * transcript would both try to answer the first question (#99).
+ * for that. Background specialists take no lane at all; they run in
+ * process-wide slots (specialist-slots.ts, #103). What must serialize is the
+ * `user` lane: two user turns over one transcript would both try to answer the
+ * first question (#99).
  *
  * The map lives on `globalThis` so it survives Next.js dev HMR — the same
  * pattern `src/lib/channels/registry.ts:42` uses for the channel registry. A

@@ -37,6 +37,8 @@ Depth: specialists can't spawn specialists, except an agent with `canSpawnSubAge
 
 Background results (#101): each is used **once**. A job that finishes while its spawning supervisor turn still runs is handed to that turn at the next step (`turn-deliveries.ts`, via `prepareStep`) and removed from `turnJobIds`. Each channel passes what is left to `dispatchTurnSpecialists` in a `finally`, **after** its awaited reply write, so the synthesis turn finds the answer in the transcript. Synthesis runs with `llm.synthesisMaxSteps` (default 10), is asked for only what is new, and may reply `NO_REPLY` (`agent/no-reply.ts`): nothing is posted, the run is still stored. Never register a batch before the reply is stored. A `prepareStep` override lasts one step (the SDK rebuilds each step from the initial messages), so anything injected there must be re-applied on every step; `makeVolatileRefresh` and `turn-deliveries.ts` both do.
 
+Waiting (#103): a supervisor turn also has `await_specialists` for the jobs it spawned this turn (`agent/supervisor-await.ts`). It waits at most `llm.supervisorAwaitMaxMs` (default 10 min; `timeout_seconds` can only shorten it), ends on graceful or force `/cancel`, and consumes what it returns (the job leaves `turnJobIds`). Unfinished jobs stay owed and the output starts with `Still running`, which the loop breaker treats as a poll. The chat waits meanwhile. Background specialists never take a chat lane: they run in process-wide slots (`concurrency/specialist-slots.ts`), uncapped unless `llm.maxConcurrentSpecialists` is set (read per job; 1 is honoured), so a waiting turn can never sit in front of its own specialist.
+
 ### Agents
 
 Each agent has `agents/<id>/AGENT.md` (`## Identity` / `## Soul`), a model with fallback chain, a tool allowlist, a RAG toggle, and `agent.yml` with `executor`: `native` (default, AI SDK loop) or `pi`.
@@ -73,7 +75,8 @@ An agent with `executor: pi` runs **every** turn in pi (requires `harness.pi.ena
 | `agent/harness-steps.ts` | `HarnessStepFolder`: one `StepEvent` per model call; retry/compaction/failure/abort become marker steps (finishReason `retry`/`compaction`/`error`/`aborted`); gate decisions land on the tool call as `permission` |
 | `db/pg-safe.ts` | `pgSafe`/`pgSafeText` replace NUL bytes and unpaired surrogates with U+FFFD before every `conversations`/`conversation_steps` write; `truncateText` never splits a surrogate pair (#83) |
 | `db/conversation.ts` | `addMessage` never throws: on failure retries without `parts`, then emits an error step (`Reply could not be stored: …`) so the turn shows **failed** (#84) |
-| `concurrency/turn-queue.ts` | Per-chat queue with two independent lanes (#99). `user`: Telegram user turns, live and recovered, one at a time so each sees the previous answer. `default`: background specialists, scheduled/synthesis turns, embed turns. Never put user turns on `default` (they'd wait for every specialist), and never queue what a running turn may be blocked on (guidance answers, approvals, `/cancel`) |
+| `concurrency/turn-queue.ts` | Per-chat queue with two independent lanes (#99). `user`: Telegram user turns, live and recovered, one at a time so each sees the previous answer. `default`: scheduled, heartbeat and synthesis turns, embed turns. Background specialists use `specialist-slots.ts` instead (#103). Never put user turns on `default` (they'd wait for every specialist), and never queue what a running turn may be blocked on (guidance answers, approvals, `/cancel`) |
+| `concurrency/specialist-slots.ts` | Process-wide FIFO slots for background specialists (#103). Cap = `llm.maxConcurrentSpecialists`, none when unset; a job cancelled while queued is skipped. The pg-boss one-off handler only hands jobs off, so its `localConcurrency` is not a cap |
 | `agent/abort-race.ts` | `raceAbort`: a force `/cancel` ends a user turn without waiting for the running tool, which may still finish on its own |
 | `telegram/message.ts`, `telegram/resume-turn.ts` | `executeTurn` queues, `runTurn` runs; transcript writes are awaited so the next turn sees them. With `llm.resumeTurnsOnRestart`, turns are recorded when queued and all resumed oldest first (`recovery-plan.ts`: age limit, global cap) |
 | `telegram/attachments.ts` | Inbound photos/documents/voice/audio/video (#97): downloaded into the workspace inbox, described in a note appended to the user text; images go on the current `Message.images` only (never stored), so history, crash recovery and pi get the note. Albums (`media_group_id`) are buffered 1.5 s into one turn. Groups still need a @mention (in the caption) or reply |
@@ -106,7 +109,7 @@ The pi adapter is vendored from edkief/ralph; keep each file's provenance header
 
 Tests: `test:pi-translate`, `test:pi-session`, `test:pi-task`, `test:pi-gate`, `test:agent-executor`, `test:harness-steps`, `test:harness-chat` (fixtures and `fake-pi.mjs` in `scripts/fixtures/pi/`). Real pi smoke test: `pnpm pi:smoke "<prompt>"`. New pi version: re-record fixtures (`scripts/fixtures/pi/README.md`) and widen `PI_VERSION_RANGE`.
 
-Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:turn-data-db` (needs a migrated Postgres in `DATABASE_URL`, else skips).
+Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:turn-data-db` (needs a migrated Postgres in `DATABASE_URL`, else skips).
 
 ## Configuration
 
@@ -118,6 +121,8 @@ llm:
   fallbacks: [...]
   maxSteps: 10
   synthesisMaxSteps: 10             # step cap of a synthesis turn (background results after the reply)
+  supervisorAwaitMaxMs: 600000      # longest one supervisor await_specialists call blocks
+  maxConcurrentSpecialists: 2       # optional process-wide cap on background specialists; unset = no cap
   pricing:                          # USD per 1M tokens, keyed "provider/model"
     "anthropic/claude-sonnet-4-5": { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 }
     # reasoning billed as output; cacheRead/cacheWrite default to input rate

@@ -192,8 +192,9 @@ export interface TurnParams {
  * User turns run one at a time per chat (#99). A turn loads the transcript when
  * it starts and stores its answer when it ends, so two overlapping turns would
  * both see the first question unanswered and both work on it. They have a lane
- * of their own: background specialists and scheduled tasks hold the chat's
- * default lane for their whole run, and the user must not wait for those.
+ * of their own: scheduled and synthesis turns hold the chat's default lane for
+ * their whole run, and the user must not wait for those. (Background specialists
+ * run in their own process-wide slots, #103.)
  *
  * Anything a running turn may be blocked on (a guidance answer, an approval
  * button, /cancel) is handled before this point and must never be queued here.
