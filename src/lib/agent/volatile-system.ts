@@ -74,14 +74,19 @@ export async function buildVolatileSystem(chatId?: string, scope: VolatileScope 
  * same `todo_update` forever (#55). `prepareStep` is the supported escape
  * hatch: returning `messages` overrides the list for that step.
  *
- * Two details worth keeping:
+ * Three details worth keeping:
  *  - We rewrite the message in place rather than returning `prepareStep`'s
  *    `system` field. That field defaults to the top-level `system` *option*,
  *    which the executor never passes (both system blocks live in `messages` so
  *    the cache breakpoint can sit on exactly the stable one) — returning it
  *    would append a third system block rather than replace ours.
- *  - The target is found by content match against what we last emitted, not by
- *    index, so it survives any future reordering of the message list.
+ *  - An override lasts one step. The SDK builds every step's list from the
+ *    initial messages plus the responses so far, never from the previous
+ *    override (#101). So the target is always the *initial* block, and once the
+ *    block has changed the rewrite is returned on every later step, not only on
+ *    the step where the change happened.
+ *  - The target is found by content match, not by index, so it survives any
+ *    future reordering of the message list.
  *
  * The stable system message is untouched, so the prompt-cache prefix stays
  * byte-identical across steps.
@@ -95,14 +100,12 @@ export async function buildVolatileSystem(chatId?: string, scope: VolatileScope 
  *          is nothing to change — letting the caller leave `messages` alone.
  */
 export function makeVolatileRefresh(initial: string, chatId?: string, suffix = '', scope: VolatileScope = {}) {
-  let current = initial;
   return async (messages: ModelMessage[]): Promise<ModelMessage[] | undefined> => {
-    const index = messages.findIndex((m) => m.role === 'system' && m.content === current);
+    const index = messages.findIndex((m) => m.role === 'system' && m.content === initial);
     if (index === -1) return undefined; // not found — leave the list alone
     const rebuilt = await buildVolatileSystem(chatId, scope);
     const next = suffix ? `${rebuilt}\n\n${suffix}` : rebuilt;
-    if (next === current) return undefined; // unchanged; keep the array identity
-    current = next;
+    if (next === initial) return undefined; // as first sent; keep the array identity
     const updated = [...messages];
     updated[index] = { role: 'system', content: next };
     return updated;

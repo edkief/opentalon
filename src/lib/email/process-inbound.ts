@@ -39,6 +39,7 @@ import {
   allParticipantsAllowed,
 } from './address';
 import { getEmailConfig, ownAddresses, type ResolvedEmailConfig } from './config';
+import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 
 /** Coerce mailparser's references (string | string[] | undefined) into a list. */
 function refsToArray(refs: ParsedMail['references']): string[] {
@@ -283,7 +284,9 @@ async function runLlmTurn(args: {
     await sendToChat(chatId, replyText, 'markdown');
     console.log(`[email] Added and processed (chat ${chatId})`);
 
-    addMessage(chatId, threadId, 0, 'assistant', replyText, activeAgent, {
+    // Awaited: synthesis for this turn's background jobs (below) reads the
+    // transcript and must find this answer in it (#101).
+    await addMessage(chatId, threadId, 0, 'assistant', replyText, activeAgent, {
       ...extractUsage(response.result?.totalUsage ?? response.result?.usage),
       model: response.provider,
     }, response.turnId ?? turnId, buildTurnParts(response.responseMessages)).catch((err) =>
@@ -299,5 +302,7 @@ async function runLlmTurn(args: {
     // Sender is whitelisted here (we passed the whitelist guard), so a courtesy
     // error notice in-thread is appropriate.
     await sendToChat(chatId, '⚠️ Something went wrong handling your email. Please try again shortly.').catch(() => {});
+  } finally {
+    await dispatchTurnSpecialists({ chatId, agentId: activeAgent, turnJobIds, originalRequest: userContent });
   }
 }

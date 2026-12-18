@@ -27,6 +27,7 @@ import { planRecovery } from './recovery-plan';
 import { IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS } from './format';
 import { sendToChat, getBot } from './send';
 import { createChatApprover } from '../channels/approval';
+import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 
 /**
  * Startup crash recovery: find every turn still marked in-flight and re-drive
@@ -119,6 +120,10 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
 
     console.log(`[ResumeTurn] Resuming turn ${turnId} for chat ${chatId} (attempt ${attempts}/${maxAttempts})`);
 
+    // Background jobs this turn spawns. Like a live turn, it gets their results
+    // as they finish, and the rest go to synthesis after the reply is stored
+    // (#101). Without a set, spawned results were never delivered at all.
+    const turnJobIds = new Set<string>();
     try {
       // A message still waiting for its turn when the process died (#99) was
       // recorded but never reached the transcript.
@@ -147,7 +152,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
           (executedSteps === 0 ? ' — restarting from the original request' : ''),
       );
 
-      const tools = await buildHeadlessTools(chatId, threadId, agentId, scope, turnId);
+      const tools = await buildHeadlessTools(chatId, threadId, agentId, scope, turnId, turnJobIds);
       const skillsSummary = await getSkillsSummary();
       const skillsContext = skillsSummary
         ? `\n\nAvailable skills (use skill_get to read full instructions before running):\n${skillsSummary}`
@@ -162,6 +167,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
         tools,
         agentId,
         modelOverride: modelOverride ?? undefined,
+        turnJobIds,
         turnId,
         userInitiated: true,
         resumeMessages,
@@ -198,6 +204,8 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
       // Leave the pending row in place: a transient failure gets another attempt
       // on the next restart (bounded by resumeTurnsMaxAttempts above).
       console.error(`[ResumeTurn] Failed to resume turn ${turnId}:`, err);
+    } finally {
+      await dispatchTurnSpecialists({ chatId, agentId, turnJobIds, originalRequest: userContent });
     }
   }, 'user');
 }
@@ -215,6 +223,7 @@ async function buildHeadlessTools(
   agentId: string,
   scope: 'private' | 'shared',
   turnId: string,
+  turnJobIds: Set<string>,
 ): Promise<ToolSet> {
   const bot = getBot();
   const sendApprovalRequest = createChatApprover(chatId, 'resumed turn');
@@ -272,6 +281,6 @@ async function buildHeadlessTools(
       ? Object.fromEntries(Object.entries(merged).filter(([k]) => (agentToolFilter as string[]).includes(k)))
       : merged;
 
-  const specialistTools = createSpecialistTools(0, allTools, chatId, agentId, undefined, undefined, turnId, threadId, sendApprovalRequest);
+  const specialistTools = createSpecialistTools(0, allTools, chatId, agentId, undefined, turnJobIds, turnId, threadId, sendApprovalRequest);
   return { ...allTools, ...specialistTools };
 }

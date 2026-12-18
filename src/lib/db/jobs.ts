@@ -60,6 +60,11 @@ export async function getJobById(id: string): Promise<Job | undefined> {
   return result[0];
 }
 
+export async function getJobsByIds(ids: readonly string[]): Promise<Job[]> {
+  if (ids.length === 0) return [];
+  return db.select().from(jobs).where(inArray(jobs.id, [...ids]));
+}
+
 export async function getJobsByChatId(chatId: string, limit = 10): Promise<Job[]> {
   return db.select().from(jobs).where(eq(jobs.chatId, chatId)).limit(limit);
 }

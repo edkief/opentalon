@@ -5,6 +5,11 @@ import { eq, inArray, sql } from 'drizzle-orm';
 import { schedulerService } from '../scheduler';
 import { todoManager } from './todo-manager';
 import { getRunningJobsForChat } from '../db/jobs';
+import { configManager } from '../config';
+import { buildSynthesisPrompt } from './synthesis-prompt';
+
+/** Step budget of a synthesis turn when `llm.synthesisMaxSteps` is unset. */
+export const DEFAULT_SYNTHESIS_MAX_STEPS = 10;
 
 const TERMINAL_STATUSES = ['completed', 'failed', 'timed_out', 'max_steps_reached'] as const;
 type TerminalStatus = (typeof TERMINAL_STATUSES)[number];
@@ -51,6 +56,31 @@ export async function registerSpecialistBatch(options: {
 }
 
 /**
+ * Sends the background jobs a supervisor turn still owes a result for to a
+ * synthesis turn. Call it once the turn's reply is stored (#101): synthesis
+ * reads the transcript, and a turn that started before the reply landed would
+ * see the question unanswered and answer it again. Also call it on a turn's
+ * error exits, or the jobs' results are never delivered.
+ *
+ * `turnJobIds` is the set passed to llmExecutor.chat(); jobs already delivered
+ * into the running turn have been removed from it. Never throws.
+ */
+export async function dispatchTurnSpecialists(options: {
+  chatId: string;
+  agentId?: string;
+  turnJobIds: ReadonlySet<string> | undefined;
+  originalRequest: string;
+}): Promise<void> {
+  const { chatId, agentId, turnJobIds, originalRequest } = options;
+  if (!turnJobIds || turnJobIds.size === 0) return;
+  try {
+    await registerSpecialistBatch({ chatId, agentId, jobIds: [...turnJobIds], originalRequest });
+  } catch (err) {
+    console.error('[SpecialistBatch] Could not register the turn\'s background jobs:', err);
+  }
+}
+
+/**
  * Called when a specialist job completes. Re-reads the job to get its batchId,
  * then tries to dispatch the batch if all members are terminal.
  * Safe to call multiple times (CAS guard prevents double delivery).
@@ -83,23 +113,6 @@ async function maybeDispatchBatch(batchId: string): Promise<void> {
 }
 
 async function dispatchSynthesisTurn(batch: SpecialistBatch, members: Job[]): Promise<void> {
-  const single = members.length === 1;
-  // One specialist: pass the full stored result (already capped at 5000 in the
-  // jobs row) to preserve detail. Many: bound each result to keep the prompt small.
-  const perResultBudget = single ? Infinity : 3000;
-  const sections = members
-    .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0))
-    .map((j) => {
-      const label = j.taskDescription.split('\n')[0]?.slice(0, 80) ?? 'Task';
-      const result = j.result ?? j.errorMessage ?? '(no output)';
-      const truncated = result.length > perResultBudget ? result.slice(0, perResultBudget) + '...' : result;
-      const statusNote = j.status !== 'completed' ? ` [${j.status}]` : '';
-      return `[${label}]${statusNote} (job: \`${j.id}\`)\n${truncated}`;
-    })
-    .join('\n\n');
-
-  const originalRequest = batch.originalRequest ?? '(original request unavailable)';
-
   // If the chat has a todo list with pending items, this synthesis turn is
   // where they resume: the completed job IDs unblock any items tagged with
   // waiting_on_job_id, and the agent should update the list and carry on with
@@ -125,19 +138,15 @@ async function dispatchSynthesisTurn(batch: SpecialistBatch, members: Job[]): Pr
       `Call todo_clear once the goal is fully complete.`;
   }
 
-  const prompt =
-    `The user asked: "${originalRequest}"\n\n` +
-    `You previously delegated this work to ${single ? 'a background specialist' : `${members.length} background specialists`}. ` +
-    `${single ? 'It has' : 'They have'} now completed:\n\n${sections}\n\n` +
-    `Review ${single ? 'this result' : 'these results'} in context of the conversation and the user's original request. ` +
-    `Take any appropriate follow-up action (such as formatting output, saving findings to memory, or asking a clarifying question), then reply to the user. ` +
-    `Preserve important detail rather than over-summarizing — condense only where it genuinely helps. ` +
-    `Do not mention the delegation mechanics or job IDs in your reply.` +
-    todoSection;
+  const maxSteps = configManager.get().llm?.synthesisMaxSteps ?? DEFAULT_SYNTHESIS_MAX_STEPS;
+  const prompt = buildSynthesisPrompt({ originalRequest: batch.originalRequest, members, todoSection, maxSteps });
 
   const synthesisId = crypto.randomUUID();
   await schedulerService.scheduleOnce(synthesisId, batch.chatId, prompt, 0, {
     agentId: batch.agentId ?? undefined,
     synthesis: true,
+    // Bounded (#101): a synthesis turn relays and reviews. With the default
+    // budget it once re-ran a whole investigation and answered a second time.
+    maxSteps,
   });
 }

@@ -71,7 +71,13 @@ export interface ChatOptions {
    */
   orchestrationRunId?: string;
   abortSignal?: AbortSignal;
-  /** Job IDs spawned during this turn — limits awaitPendingSpecialists to only these. */
+  /**
+   * Job IDs spawned during this turn; spawn_specialist adds to it. For a
+   * specialist it limits awaitPendingSpecialists to only these. For a supervisor
+   * turn, each job delivered into the turn mid-run is removed (#101), so after
+   * chat() the set holds the jobs still owed a synthesis turn: the caller passes
+   * it to dispatchTurnSpecialists once the reply is stored.
+   */
   turnJobIds?: Set<string>;
   /**
    * True when this turn was triggered by a fresh user message (Telegram/web chat),
