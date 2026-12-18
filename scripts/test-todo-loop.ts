@@ -123,14 +123,29 @@ async function main(): Promise<void> {
   ok('non-system messages are preserved', rewritten![2] === messages[2]);
   ok('the original array is not mutated', messages[1].content === initialVolatile);
 
-  // The refresher tracks what it last emitted, so it keeps finding its target on
-  // later steps even though the caller's array no longer matches the initial text.
+  // A prepareStep override lasts one step: the AI SDK builds every step's list
+  // from the initial messages plus the responses so far, never from the last
+  // override (#101). So a later step hands the refresher the *initial* block
+  // again, with the step's responses appended, and the refreshed block must be
+  // put back even when nothing changed since the previous step.
+  const laterStep: ModelMessage[] = [...messages, { role: 'assistant', content: 'working on it' }];
+  const unchangedSinceLastStep = await refresh(laterStep);
+  ok('a later step with no new change still gets the refreshed block', unchangedSinceLastStep !== undefined
+    && String(unchangedSinceLastStep[1].content).includes('- [x] pending item'));
+  ok('the later step keeps its own responses', unchangedSinceLastStep?.[3] === laterStep[3]);
+
   const list2 = todoManager.load(SCOPE)!;
   list2.todos.push({ id: 'bbbbbbbb-0000-0000-0000-000000000000', text: 'added mid-turn', done: false });
   todoManager.save(SCOPE, list2);
-  const rewrittenAgain = await refresh(rewritten!);
+  const rewrittenAgain = await refresh(laterStep);
   ok('a later step refreshes again', rewrittenAgain !== undefined);
   ok('the second refresh picks up the newly added item', String(rewrittenAgain![1].content).includes('added mid-turn'));
+
+  // Back to the state first sent: nothing to rewrite.
+  const list3 = todoManager.load(SCOPE)!;
+  list3.todos = [{ ...list3.todos[0], done: false }];
+  todoManager.save(SCOPE, list3);
+  ok('a block back at its initial state leaves the list alone', (await refresh(laterStep)) === undefined);
 
   ok('an unrecognised message list is left alone', (await refresh([stable, { role: 'user', content: 'x' }])) === undefined);
 
