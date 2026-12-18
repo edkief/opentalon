@@ -27,6 +27,7 @@ import { agentRegistry } from '../soul';
 import type { SoulConfig } from '../soul';
 import { IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS } from './format';
 import { enqueueForChat } from './state';
+import { specialistSlots } from '../concurrency/specialist-slots';
 import { isNoReply } from '../agent/no-reply';
 import { sendToChat, getBot } from './send';
 import { buildResumeHistory, buildResumeTaskMessage, stepLimitKeyboard, stepLimitNotice } from './scheduled-resume';
@@ -536,16 +537,35 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
     }
   };
 
-  enqueueForChat(chatId, async () => {
-    try {
-      await runTask();
-    } finally {
-      // A background specialist's todo list is scoped to its id; drop it with
-      // the run so {specialistId}.json files don't pile up in the workspace.
-      // Mirrors executeSpecialist's cleanup on the inline path.
-      if (specialistId) todoManager.clear(specialistId);
-    }
-  });
+  if (specialistId) {
+    // A background specialist is stateless and never writes the transcript, so
+    // it doesn't take the chat's lane (#103). Holding it there ran one chat's
+    // specialists one at a time, and deadlocked any turn on the same lane (an
+    // embed turn) that waited for its own specialist. It takes a process-wide
+    // slot instead, which is where llm.maxConcurrentSpecialists applies.
+    void specialistSlots().run(async () => {
+      try {
+        // It may have waited for a slot: don't run a job that was cancelled
+        // (dashboard) or failed (leak reaper) meanwhile.
+        const job = await getJobById(specialistId).catch(() => undefined);
+        if (job && job.status !== 'pending' && job.status !== 'running') {
+          console.log(`[runScheduledTask] Specialist ${specialistId} is already ${job.status}; not running it.`);
+          return;
+        }
+        await runTask();
+      } finally {
+        // A background specialist's todo list is scoped to its id; drop it with
+        // the run so {specialistId}.json files don't pile up in the workspace.
+        // Mirrors executeSpecialist's cleanup on the inline path.
+        todoManager.clear(specialistId);
+      }
+    }).catch((err) => console.error(`[runScheduledTask] Specialist ${specialistId} failed:`, err));
+    return;
+  }
+
+  // Scheduled, heartbeat and synthesis turns read and write the transcript:
+  // they keep the chat's default lane.
+  enqueueForChat(chatId, runTask);
 }
 
 /**

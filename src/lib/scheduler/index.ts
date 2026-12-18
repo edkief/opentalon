@@ -14,6 +14,8 @@ export const WORKFLOW_RESUME_QUEUE = 'workflow-resume';
 
 export const TASK_QUEUE_PREFIX = 'task-';
 export const ONE_OFF_QUEUE = 'once-off-tasks';
+/** pg-boss worker concurrency of ONE_OFF_QUEUE; its handler returns at once (see initialize). */
+const ONE_OFF_WORKER_CONCURRENCY = 2;
 const SCHEDULER_REQUEST_QUEUE = 'scheduler-requests';
 const DISABLED_TASKS_QUEUE = 'scheduler-disabled';
 
@@ -307,9 +309,10 @@ class SchedulerService {
     // Initial sync of all existing task:* schedules
     await this.syncWorkers();
 
-    // Ensure one-off queue worker is registered with configured concurrency (min 2)
-    const maxConcurrent = Math.max(2, configManager.get().llm?.maxConcurrentSpecialists ?? 2);
-    await this.registerWorker(ONE_OFF_QUEUE, runFn, maxConcurrent);
+    // The one-off handler only hands each job off (a specialist to its slot, any
+    // other run to its chat lane) and returns, so this is not a concurrency cap:
+    // llm.maxConcurrentSpecialists applies in concurrency/specialist-slots.ts (#103).
+    await this.registerWorker(ONE_OFF_QUEUE, runFn, ONE_OFF_WORKER_CONCURRENCY);
 
     // Register workflow orchestration queues
     await this.initWorkflowQueues();
