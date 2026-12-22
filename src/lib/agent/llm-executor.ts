@@ -17,7 +17,8 @@ import { retrieveContext } from '../memory';
 import { resolveModelList, parseModelString, resolveAuxModel } from './model-resolver';
 import type { ResolvedModel } from './model-resolver';
 import { todoManager } from './todo-manager';
-import { buildVolatileSystem, makeVolatileRefresh } from './volatile-system';
+import { buildVolatileSystem, openTurnState, withTurnState } from './volatile-system';
+import { createTurnNotes } from './turn-notes';
 import { createTurnDeliveries, truncateSpecialistResult } from './turn-deliveries';
 import { SPECIALIST_RESULT_CONTRACT } from './result-contract';
 import { listSkills } from '../tools';
@@ -138,20 +139,15 @@ export class LLMExecutor {
   }
 
   /**
-   * Builds the system prompt as two blocks so provider prompt caches key on a
-   * stable prefix:
-   *   - `stable`: identity, soul, core memory, per-turn context, framework
-   *     instructions, tools environment, and agents/skills/workflows lists.
-   *     Byte-identical across every step of a turn (main/finalise/todo-check)
-   *     and across turns until the agent's config or Core Memory changes.
-   *   - `volatile`: current date/time (minute granularity), active todos, and
-   *     running background specialists — content that can legitimately change
-   *     step-to-step within a single turn.
-   * Emitted as two separate system messages (the AI SDK accepts multiple)
-   * rather than concatenated, so the stable block's cache-control breakpoint
-   * covers exactly the stable tokens.
+   * Builds the system prompt: identity, soul, core memory, per-turn context,
+   * framework instructions, tools environment, and agents/skills/workflows
+   * lists. Byte-identical across every step of a turn (main/finalise/todo-check)
+   * and across turns until the agent's config or Core Memory changes, because
+   * provider prompt caches key on it. Date/time, todos and running specialists
+   * change step to step: they belong in the turn state (./volatile-system),
+   * never here (#107).
    */
-  async getSystemPrompt(context: string = '', agentId: string = 'default', chatId?: string, statelessSpecialist: boolean = false, specialistId?: string, runScopeId?: string): Promise<{ stable: string; volatile: string }> {
+  async getSystemPrompt(context: string = '', agentId: string = 'default', statelessSpecialist: boolean = false): Promise<string> {
     const sm = agentRegistry.getSoulManager(agentId);
     const agentConfig = sm.getConfig();
     const agentContent = sm.getContent();
@@ -188,13 +184,15 @@ export class LLMExecutor {
 ## Task execution
 For quick tasks (single tool call, simple questions), respond directly. For multi-step or long-running tasks, prefer spawning a background specialist via spawn_specialist with background: true and immediately reply with a brief acknowledgement — this frees you to handle new messages while the task runs. When you need a specialist's result to continue this turn (to act on it, or to decide your next step), call await_specialists with its job ID instead; the chat waits meanwhile, so do this only when the result is needed now, and pass timeout_seconds when you expect it to be quick. If it returns "Still running", reply and let the result come later. Once you have delegated a piece of work, do not also do it yourself: if the specialist finishes while you are still working, its result is delivered to you in this turn; otherwise you are re-invoked with it after you reply. For multi-step tasks you handle directly, use todo_create to set a goal and task list before starting work, then call todo_update to mark items done as you progress.
 
+The date and time, your active todos and any running specialists come in "Current state" notes the system adds to the conversation, and again whenever they change. Only the newest note counts: older ones stay as history.
+
 Todo lists are per-task, not permanent: a leftover list is cleared at the next user message once it is fully done, or once it has gone untouched for ~30 minutes with no background specialists running (a recently-updated list survives, so pausing mid-task to ask the user something is safe). If you delegate a todo item to a background specialist, link it by calling todo_update with waiting_on_job_id set to the job ID returned by spawn_specialist — the item then shows as delegated (in progress, not dropped), and when the specialist completes you will be re-invoked with the list so you can mark it done and continue the remaining items. Ending your turn with pending items that are delegated to running background jobs is normal and correct — reply to the user and stop.`);
       stableParts.push(`
 
 ## Spawning Specialist Agents and Scheduling Tasks
 - You can spawn specialist agents to delegate work using the spawn_specialist tool and schedule tasks using the schedule_task tool
 - Delegation must use \`spawn_specialist\`. If that tool is not loaded, use \`search_tools\`/\`load_tools\` to load the \`agents\` family. Never use \`run_shell\` to imitate delegation or invoke another agent tool.
-- **Background specialists**: results are delivered automatically to this conversation when complete — do not re-check, re-spawn, or redo their work. Any currently running specialists are listed in a separate "Background Specialists In Progress" note below, if any are active. After spawning, tag any todo items the specialist is handling via todo_update with waiting_on_job_id (see Task execution above).
+- **Background specialists**: results are delivered automatically to this conversation when complete — do not re-check, re-spawn, or redo their work. Any currently running specialists are listed under "Background Specialists In Progress" in the current-state notes. After spawning, tag any todo items the specialist is handling via todo_update with waiting_on_job_id (see Task execution above).
 - **Scheduled tasks** (cron): never assume a schedule exists based on chat history alone — verify with the scheduling tools before creating or modifying one.`);
     }
 
@@ -279,10 +277,7 @@ Guidance for the \`run_shell\` tool (kept here, once, rather than repeated in ev
 - **Waiting:** don't poll with \`sleep\` — each poll costs a step. Call \`wait_for\` once with the pid, the log and a pattern, or a done-marker file; it returns as soon as the work finishes, and after a timeout says it is still running so you can call it again.
 - **Environment variables:** \`TELEGRAM_CHAT_ID\` and \`TELEGRAM_BOT_TOKEN\` are available. If a GitHub token is configured, \`GH_TOKEN\` and \`GITHUB_TOKEN\` are set (bare token) — use them for \`gh\` and the GitHub API instead of reading \`.git-credentials\`.`);
 
-    // ── Volatile tail: changes step-to-step within a turn, kept out of the
-    // cached stable block. Built in ./volatile-system so the same renderer can
-    // be re-run per step — see makeVolatileRefresh() and #55.
-    return { stable: stableParts.join(''), volatile: await buildVolatileSystem(chatId, { specialistId: statelessSpecialist ? specialistId : undefined, runScopeId }) };
+    return stableParts.join('');
   }
 
   /**
@@ -589,10 +584,18 @@ You are running as a background specialist. When you need multiple sub-tasks don
       ? formatDeferredToolFamilyDirectory(tools, deferredActive)
       : '';
 
-    const { stable: baseStableSystem, volatile: baseVolatileSystem } = await this.getSystemPrompt(context, agentId, chatId, statelessSpecialist, specialistId, runScopeId);
-    const volatileSystem = deferredFamilyDirectory
-      ? `${baseVolatileSystem}\n\n${deferredFamilyDirectory}`
-      : baseVolatileSystem;
+    // The clock, todos and running specialists. Sent with the user's message and
+    // then only as notes at the end, so no step rewrites what an earlier one sent
+    // and the model server can reuse its prompt cache (#107).
+    const turnState = await openTurnState(chatId, {
+      specialistId: statelessSpecialist ? specialistId : undefined,
+      runScopeId,
+    });
+    const baseSystem = await this.getSystemPrompt(context, agentId, statelessSpecialist);
+    // Computed once per turn: load_tools changes the active set, not this list.
+    const baseStableSystem = deferredFamilyDirectory
+      ? `${baseSystem}\n\n${deferredFamilyDirectory}`
+      : baseSystem;
     // Append fork-and-wait guidance when running as a background specialist with sub-agent tools
     const stableSystemPrompt = specialistId && tools && 'spawn_specialist' in tools
       ? baseStableSystem + this.getForkAndWaitGuidance()
@@ -612,14 +615,13 @@ You are running as a background specialist. When you need multiple sub-tasks don
     // Stable block: identical across every step of this turn (and across turns
     // until agent config/soul/memory changes) — this is what a provider prompt
     // cache keys on, so volatile content (timestamp, todos, running jobs) must
-    // never appear here. See volatileSystem below, emitted as a separate
-    // trailing system message.
+    // never appear here. See turnState above.
     const stableSystemContent = additionalInstructions
       ? `## Framework Instructions\n${stableSystemPrompt}\n\n## Additional Instructions\n${additionalInstructions}`
       : stableSystemPrompt;
     // Combined view used only for step-log display (systemPrompt field) — not
     // sent to the model as a single block.
-    const systemContent = `${stableSystemContent}\n\n${volatileSystem}`;
+    const systemContent = `${stableSystemContent}\n\n${turnState.block}`;
     const mappedMessages = messages.flatMap(toModelMessages);
 
     // ── RAG: retrieve once per turn, not once per step. ─────────────────────
@@ -679,8 +681,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         // ignored by other providers (providerOptions are namespaced).
         providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } },
       },
-      { role: 'system', content: volatileSystem },
-      ...mappedMessages,
+      ...withTurnState(mappedMessages, turnState.block),
       // Crash recovery: replay tool activity this turn already executed before a
       // restart, so the model continues rather than redoing it. Empty in the
       // normal (non-resumed) path. See src/lib/agent/resume.ts.
@@ -692,15 +693,6 @@ You are running as a background specialist. When you need multiple sub-tasks don
 
     const wrapModel = (model: LanguageModel): LanguageModel => wrapModelWithToolCompression(model, chatId);
 
-    // Keeps the volatile system block (todos, running specialists, clock) in
-    // sync with reality as the multi-step loop progresses — see
-    // makeVolatileRefresh(). Shared by the main turn and the finalise turn so
-    // both see the same state; the todo-check turn rebuilds its own copy below.
-    const refreshVolatile = makeVolatileRefresh(volatileSystem, chatId, deferredFamilyDirectory, {
-      specialistId: statelessSpecialist ? specialistId : undefined,
-      runScopeId,
-    });
-
     // A supervisor turn gets the result of each background specialist it spawned
     // as soon as that job finishes, at the next step (#101). Delivered jobs leave
     // `turnJobIds`, so the caller only sends the rest to a synthesis turn.
@@ -711,6 +703,9 @@ You are running as a background specialist. When you need multiple sub-tasks don
           logLabel: `turn ${turnId}`,
         })
       : undefined;
+    // Everything the framework tells the model mid-turn, added at the end and
+    // kept in place (#107). State comes last, so the newest list is what it reads.
+    const turnNotes = createTurnNotes([...(deliveries ? [deliveries] : []), turnState.notes()]);
 
     // ── #19 part 2: deferred / on-demand tool loading (opt-in) ──────────────
     // When enabled, only a small core plus the search_tools/load_tools meta-
@@ -750,14 +745,12 @@ You are running as a background specialist. When you need multiple sub-tasks don
             ? [stepCountIs(maxSteps), () => turnCancel.shouldStop()]
             : stepCountIs(maxSteps),
           prepareStep: async ({ messages }: { messages: ModelMessage[] }) => {
-            const refreshed = (await refreshVolatile(messages)) ?? messages;
-            const withResults = deliveries ? await deliveries.apply(refreshed) : undefined;
-            const next = withResults ?? refreshed;
+            const withNotes = await turnNotes.apply(messages);
             return {
               ...(deferredActive
                 ? { activeTools: [...deferredActive] as (keyof typeof effectiveTools)[] }
                 : {}),
-              ...(next !== messages ? { messages: next } : {}),
+              ...(withNotes ? { messages: withNotes } : {}),
             };
           },
         }
@@ -781,8 +774,9 @@ You are running as a background specialist. When you need multiple sub-tasks don
           .filter(Boolean);
         const attributionInput = {
           stableSystem: stableSystemContent,
-          volatileSystem,
-          messages: fullMessages.filter((m) => m.role !== 'system'),
+          volatileSystem: turnState.block,
+          // Without the state block, which is counted on its own.
+          messages: [...mappedMessages, ...(resumeMessages ?? [])].filter((m) => m.role !== 'system'),
           tools,
           ragContext: injectedRagContext,
         };
@@ -1060,12 +1054,14 @@ You are running as a background specialist. When you need multiple sub-tasks don
           ...(guardedTools ?? {}),
           ...makeReplaceFinalResponseTool((text: string) => { replacementText = text; }),
         };
+        // This pass starts from the turn's initial messages again, so it needs its own notes.
+        const finaliseNotes = createTurnNotes([turnState.notes()]);
         const finaliseToolOptions = {
           tools: finaliseTools,
           toolChoice: 'auto' as const,
           stopWhen: stepCountIs(maxSteps),
           prepareStep: async ({ messages }: { messages: ModelMessage[] }) => {
-            const updated = await refreshVolatile(messages);
+            const updated = await finaliseNotes.apply(messages);
             return updated ? { messages: updated } : {};
           },
         };
@@ -1214,12 +1210,10 @@ You are running as a background specialist. When you need multiple sub-tasks don
           // needed here — this is the single biggest context saving of the
           // three auxiliary turns.
           const todoCheckModel = resolveAuxModel(cfg.auxModel, resolved);
-          const lastUserMessage = [...fullMessages].reverse().find((m) => m.role === 'user');
-          // fullMessages[1] is the turn-start volatile block, whose Active Todos
-          // list is by definition stale here — this turn only runs because the
-          // list changed during the turn. Sending it alongside todoCheckNote's
-          // freshly formatted list would show the model two contradicting
-          // versions of the same list (#55), so rebuild it.
+          const lastUserMessage = mappedMessages.findLast((m) => m.role === 'user');
+          // Taken from before the turn-start state was added to it: this pass only
+          // runs because the list changed since, and next to todoCheckNote's fresh
+          // list the model would see two versions of it (#55). Render the state anew.
           const todoCheckVolatile = await buildVolatileSystem(chatId, { runScopeId });
           const todoCheckArgs = {
             model: wrapModel(todoCheckModel.model),

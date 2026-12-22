@@ -15,6 +15,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { agentRegistry } from '../src/lib/soul';
 import { getBuiltInTools, getRegisteredTools, getWorkspaceDir } from '../src/lib/tools';
 import { getConversationHistory, addMessage, clearConversationForAgent } from '../src/lib/db';
+import { buildVolatileSystem } from '../src/lib/agent/volatile-system';
 import { llmExecutor } from '../src/lib/agent';
 import { logBus } from '../src/lib/agent/log-bus';
 import type { StepEvent } from '../src/lib/agent/log-bus';
@@ -103,11 +104,11 @@ async function printSystemPrompt(agentId: string, chatId: string) {
   const temp  = agentCfg.temperature ?? configManager.get().llm?.temperature ?? 0.7;
   const maxSteps = configManager.get().llm?.maxSteps ?? 10;
 
-  const { stable, volatile } = await llmExecutor.getSystemPrompt(
+  const stable = await llmExecutor.getSystemPrompt(
     `CLI test harness. Agent workspace: ${getWorkspaceDir()}.`,
     agentId,
-    chatId,
   );
+  const volatile = await buildVolatileSystem(chatId);
 
   console.log(`\n${hr('═')}`);
   console.log(paint(c.bold, '  SYSTEM PROMPT (stable — cached prefix)'));

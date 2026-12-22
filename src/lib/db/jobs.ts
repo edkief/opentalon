@@ -84,7 +84,9 @@ export async function getRunningJobsForChat(chatId: string, runScopeId?: string)
       eq(jobs.chatId, chatId),
       inArray(jobs.status, ['pending', 'running']),
       runScopeId ? eq(jobs.runScopeId, runScopeId) : isNull(jobs.runScopeId),
-    ));
+    ))
+    // A fixed order: the list goes into prompts, where a reshuffle reads as a change.
+    .orderBy(jobs.createdAt, jobs.id);
 }
 
 export async function getMaxStepsJobs(): Promise<Job[]> {

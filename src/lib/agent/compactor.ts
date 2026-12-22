@@ -127,7 +127,9 @@ export async function compactConversation(args: CompactArgs): Promise<CompactOut
       // main turn succeeding on MiniMax-M3 while the compactor got back
       // "context window exceeds limit" because uncompressed results ballooned
       // the compactor's payload well beyond what the main turn sent.
-      model: wrapModelWithToolCompression(compactorModel.model, chatId),
+      // One call over the whole history: there is no next step whose cache could be
+      // lost, so old results are compacted right away.
+      model: wrapModelWithToolCompression(compactorModel.model, chatId, { compactChars: 0 }),
       messages,
       temperature: AUX_TEMPERATURE,
       maxRetries: 2,

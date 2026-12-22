@@ -34,14 +34,6 @@ export type { ParsedTodo } from './todo-utils';
  */
 export const TODO_STALE_TTL_MS = 30 * 60_000;
 
-function formatAge(ms: number): string {
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return 'under a minute';
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h ${minutes % 60}m`;
-}
-
 class TodoManager {
   private todosDir(): string {
     return path.join(getWorkspaceDir(), 'todos');
@@ -84,21 +76,6 @@ class TodoManager {
     } catch {
       // nothing to hand over
     }
-  }
-
-  /** Returns a markdown summary for system prompt injection, or '' if no list. */
-  getSummary(chatId: string): string {
-    const list = this.load(chatId);
-    if (!list || list.todos.length === 0) return '';
-    // Age line grounds the model's judgment of whether the list is still the
-    // current task. Minute granularity — the volatile prompt block already
-    // changes per-minute (timestamp), so this adds no extra cache busting.
-    const ageMs = list.updatedAt ? Date.now() - new Date(list.updatedAt).getTime() : undefined;
-    const ageLine =
-      ageMs !== undefined && ageMs >= 0
-        ? `(last updated ${formatAge(ageMs)} ago)\n`
-        : '';
-    return ageLine + this.format(list);
   }
 
   /**

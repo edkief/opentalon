@@ -113,14 +113,74 @@ async function applyLimit(
   };
 }
 
-export function createToolCompressionMiddleware(chatId?: string): LanguageModelMiddleware {
+export interface CompactionLimits {
+  /** Most-recent tool messages that are never compacted. */
+  window: number;
+  /** Cap on a result that has not been compacted. */
+  maxChars: number;
+  /** What a compacted result keeps. */
+  headChars: number;
+  /** Compact only once that frees this many chars; 0 compacts every result as it leaves the window. */
+  compactChars: number;
+}
+
+/**
+ * Decides which tool messages are compacted, given the result lengths of every
+ * tool message so far (#107).
+ *
+ * Compacting a result changes text the model server has already processed, so its
+ * prompt cache is lost from there on. Doing it to one result at a time, as each
+ * left the window, lost it at almost every step. Instead old results wait until
+ * compacting all of them frees `compactChars`, and are then done together.
+ *
+ * Replays the turn from its first tool message, so the answer for a prompt depends
+ * only on that prompt: a longer one never undoes or adds to an earlier decision
+ * except by a new compaction.
+ *
+ * @returns `count`: how many of the oldest messages are compacted. `freed`: set
+ *          when the newest message triggered a compaction, the chars it frees.
+ */
+export function planCompaction(
+  lengths: readonly (readonly number[])[],
+  limits: CompactionLimits,
+): { count: number; previous: number; freed?: number } {
+  const saving = (parts: readonly number[]): number =>
+    parts.reduce((sum, n) => sum + Math.max(0, Math.min(n, limits.maxChars) - limits.headChars), 0);
+
+  let count = 0;
+  let previous = 0;
+  let freed: number | undefined;
+  let waiting = 0;
+  for (let arrived = 1; arrived <= lengths.length; arrived++) {
+    freed = undefined;
+    previous = count;
+    const eligible = arrived - limits.window;
+    if (eligible <= 0) continue;
+    waiting += saving(lengths[eligible - 1]);
+    if (waiting >= limits.compactChars) {
+      if (waiting > 0) freed = waiting;
+      count = eligible;
+      waiting = 0;
+    }
+  }
+  return { count, previous, freed };
+}
+
+export function createToolCompressionMiddleware(
+  chatId?: string,
+  overrides: Partial<CompactionLimits> = {},
+): LanguageModelMiddleware {
   return {
     specificationVersion: 'v3',
     transformParams: async ({ params }) => {
       const cfg = configManager.get().llm ?? {};
-      const window = cfg.toolResultWindow ?? 3;
-      const maxChars = cfg.toolResultMaxChars ?? 8_000;
-      const headChars = cfg.toolResultHeadChars ?? 2_000;
+      const limits: CompactionLimits = {
+        window: cfg.toolResultWindow ?? 3,
+        maxChars: cfg.toolResultMaxChars ?? 8_000,
+        headChars: cfg.toolResultHeadChars ?? 2_000,
+        compactChars: cfg.toolResultCompactChars ?? 32_000,
+        ...overrides,
+      };
 
       const prompt = params.prompt;
 
@@ -132,9 +192,18 @@ export function createToolCompressionMiddleware(chatId?: string): LanguageModelM
 
       if (toolIndices.length === 0) return params;
 
-      // Split into window set (last N) and old set (the rest)
-      const windowSet = new Set(toolIndices.slice(-window));
-      const oldSet = new Set(toolIndices.slice(0, Math.max(0, toolIndices.length - window)));
+      const lengths = toolIndices.map((i) =>
+        (prompt[i].content as ToolResultPart[])
+          .filter((part) => part.type === 'tool-result')
+          .map((part) => extractText(part.output).length));
+      const plan = planCompaction(lengths, limits);
+      const compacted = new Set(toolIndices.slice(0, plan.count));
+      if (plan.freed !== undefined && limits.compactChars > 0) {
+        const first = lengths.findIndex((parts, k) => k >= plan.previous && parts.some((n) => n > limits.headChars));
+        console.log(
+          `[toolCompression] ${chatId ? `${chatId}: ` : ''}compacted old tool results: ~${plan.freed} chars freed, prompt changed from message ${toolIndices[first]} of ${prompt.length}`,
+        );
+      }
 
       // Recovery hint appended after the char-count marker, pointing the agent
       // at the ephemeral file holding the full, untruncated output.
@@ -149,11 +218,11 @@ export function createToolCompressionMiddleware(chatId?: string): LanguageModelM
         prompt.map(async (msg, idx) => {
           if (msg.role !== 'tool') return msg;
 
-          const inWindow = windowSet.has(idx);
-          const limit = inWindow ? maxChars : headChars;
-          const marker = inWindow
-            ? (n: number, p: string | null) => ` …[${n} chars truncated${recoverHint(p)}]`
-            : (n: number, p: string | null) => ` …[${n} chars, outside context window${recoverHint(p)}]`;
+          const isCompacted = compacted.has(idx);
+          const limit = isCompacted ? limits.headChars : limits.maxChars;
+          const marker = isCompacted
+            ? (n: number, p: string | null) => ` …[${n} chars, outside context window${recoverHint(p)}]`
+            : (n: number, p: string | null) => ` …[${n} chars truncated${recoverHint(p)}]`;
 
           let msgModified = false;
           const newContent = await Promise.all(
@@ -178,8 +247,12 @@ export function createToolCompressionMiddleware(chatId?: string): LanguageModelM
   };
 }
 
-export function wrapModelWithToolCompression(model: LanguageModel, chatId?: string): LanguageModel {
-  return wrapLanguageModel({ model: model as Parameters<typeof wrapLanguageModel>[0]['model'], middleware: createToolCompressionMiddleware(chatId) }) as LanguageModel;
+export function wrapModelWithToolCompression(
+  model: LanguageModel,
+  chatId?: string,
+  overrides?: Partial<CompactionLimits>,
+): LanguageModel {
+  return wrapLanguageModel({ model: model as Parameters<typeof wrapLanguageModel>[0]['model'], middleware: createToolCompressionMiddleware(chatId, overrides) }) as LanguageModel;
 }
 
 /**
