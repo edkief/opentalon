@@ -73,6 +73,7 @@ llm:
   # copy points to it — the agent can recover it with the read_file tool.
   #
   # toolResultWindow: 3        # most-recent tool results kept at full fidelity
+  # toolResultCompactChars: 32000  # compress older results in bulk, once that frees this many chars (0 = one by one)
   # toolResultMaxChars: 8000   # max chars for a result inside that window
   # toolResultHeadChars: 2000  # chars kept for older results (0 = marker only)
   #

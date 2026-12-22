@@ -39,6 +39,7 @@
     "test:mcp-reconnect": "tsx scripts/test-mcp-reconnect.ts",
     "test:deferred-tools": "tsx scripts/test-deferred-tools.ts",
     "test:todo-loop": "tsx scripts/test-todo-loop.ts",
+    "test:prompt-prefix": "tsx scripts/test-prompt-prefix.ts",
     "test:turn-deliveries": "tsx scripts/test-turn-deliveries.ts",
     "test:supervisor-await": "tsx scripts/test-supervisor-await.ts",
     "test:tool-loop-breaker": "tsx scripts/test-tool-loop-breaker.ts",
