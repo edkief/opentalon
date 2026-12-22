@@ -154,7 +154,7 @@ async function main(): Promise<void> {
   const EXECUTOR_SOURCE = fs.readFileSync(path.join(ROOT, 'src/lib/agent/llm-executor.ts'), 'utf8');
   ok('main turn prepareStep applies it', /prepareStep: async \(\{ messages \}[\s\S]{0,400}refreshVolatile\(messages\)/.test(EXECUTOR_SOURCE));
   ok('finalise turn applies it', /finaliseToolOptions = \{[\s\S]{0,400}refreshVolatile\(messages\)/.test(EXECUTOR_SOURCE));
-  ok('todo-check rebuilds its own volatile block', EXECUTOR_SOURCE.includes('const todoCheckVolatile = await buildVolatileSystem(chatId)'));
+  ok('todo-check rebuilds its own volatile block', EXECUTOR_SOURCE.includes('const todoCheckVolatile = await buildVolatileSystem(chatId, { runScopeId })'));
   ok('todo-check no longer forwards the stale fullMessages[1]', !EXECUTOR_SOURCE.includes('fullMessages[1],'));
 
   console.log('\n[6] A specialist sees its own todos, never its supervisor\'s');
@@ -181,6 +181,49 @@ async function main(): Promise<void> {
   ok('the running-jobs list is skipped for a specialist', VOLATILE_SOURCE.includes('if (chatId && !scope.specialistId)'));
   ok('the executor scopes the per-step refresh too', /makeVolatileRefresh\(volatileSystem, chatId, deferredFamilyDirectory, \{\s*specialistId/.test(EXECUTOR_SOURCE));
   ok('a specialist run skips the chat-scoped todo-check', EXECUTOR_SOURCE.includes('if (chatId && !specialistId && !effectiveAbortSignal?.aborted'));
+
+  console.log('\n[7] A scheduled run and the conversation never share a list (#105)');
+
+  const RUN = 'run-5678';
+  const runTools = getTodoTools({ chatId: SCOPE, todoScopeId: RUN });
+  const callRun = (name: string, input: unknown) => (runTools[name].execute as unknown as Exec)(input, {});
+  const has = (msgs: ModelMessage[] | undefined, text: string) => String(msgs?.[1].content).includes(text);
+
+  await call('todo_create', { goal: 'User plan', todos: ['user item'] });
+  const userBlock = await buildVolatileSystem(SCOPE);
+  const runBlock = await buildVolatileSystem(SCOPE, { runScopeId: RUN });
+  ok('a run starts without the conversation\'s list', !runBlock.includes('user item'));
+
+  // The incident: the scheduled run creates its list while the user turn runs.
+  await callRun('todo_create', { goal: 'Scheduled plan', todos: ['scheduled item'] });
+  ok('the run\'s todo_create leaves the conversation\'s list alone', todoManager.load(SCOPE)?.goal === 'User plan');
+  await call('todo_add', { todos: ['second user item'] });
+  const withBlock = (block: string): ModelMessage[] => [stable, { role: 'system', content: block }];
+  const userStep = await makeVolatileRefresh(userBlock, SCOPE)(withBlock(userBlock));
+  ok('the user turn\'s next step shows its own list only', has(userStep, 'second user item') && !has(userStep, 'scheduled item'));
+  const runStep = await makeVolatileRefresh(runBlock, SCOPE, '', { runScopeId: RUN })(withBlock(runBlock));
+  ok('the run\'s next step shows its own list only', has(runStep, 'scheduled item') && !has(runStep, 'user item'));
+
+  todoManager.move(RUN, 'run-resumed');
+  ok('a resumed run takes the stopped run\'s list over', todoManager.load('run-resumed')?.goal === 'Scheduled plan' && todoManager.load(RUN) === null);
+  todoManager.move('no-such-run', 'run-resumed');
+  ok('moving a missing list changes nothing', todoManager.load('run-resumed')?.goal === 'Scheduled plan');
+  await callRun('todo_clear', {});
+  ok('the run\'s todo_clear leaves the conversation\'s list alone', todoManager.load(SCOPE)?.goal === 'User plan');
+
+  ok('the job list is scoped to the run', VOLATILE_SOURCE.includes('getRunningJobsForChat(chatId, scope.runScopeId)'));
+  ok('the executor builds the prompt for the run', EXECUTOR_SOURCE.includes('statelessSpecialist, specialistId, runScopeId);'));
+  ok('…and refreshes it for the run', /makeVolatileRefresh\([^{]*\{[^}]*runScopeId/.test(EXECUTOR_SOURCE));
+  ok('the todo-check reads the run\'s list and jobs', EXECUTOR_SOURCE.includes('todoManager.load(runScopeId ?? chatId)')
+    && EXECUTOR_SOURCE.includes('getRunningJobsForChat(chatId, runScopeId)'));
+  const SCHEDULED_SOURCE = fs.readFileSync(path.join(ROOT, 'src/lib/telegram/scheduled-task.ts'), 'utf8');
+  ok('scheduled and heartbeat runs get a scope; synthesis and specialists don\'t',
+    SCHEDULED_SOURCE.includes('const ownRunScopeId = !specialistId && !isSynthesisTurn ? crypto.randomUUID() : undefined;'));
+  ok('their todo tools use it', SCHEDULED_SOURCE.includes('todoScopeId: specialistId ?? ownRunScopeId'));
+  ok('so do the executor and the jobs they spawn', /orchestrationRunId: runId,\s*runScopeId,/.test(SCHEDULED_SOURCE)
+    && SCHEDULED_SOURCE.includes('sendApprovalRequest, runScopeId)'));
+  ok('the list goes with the run unless it can be resumed', SCHEDULED_SOURCE.includes('if (ownRunScopeId && !keepTodos) todoManager.clear(ownRunScopeId)')
+    && /if \(runId\) \{\s*keepTodos = true;/.test(SCHEDULED_SOURCE));
 
   console.log('\n[todo items] todo_create / todo_add accept {text} objects (#89)');
   type Schema = { safeParse: (v: unknown) => { success: boolean; data?: unknown; error?: { issues: { message: string }[] } } };

@@ -70,6 +70,13 @@ export interface ChatOptions {
    * cancellation registration or fork-and-wait prompt injection.
    */
   orchestrationRunId?: string;
+  /**
+   * Set for a scheduled or heartbeat run (#105): the scope that owns its todo
+   * list and background jobs. Unset means they belong to the conversation
+   * (`chatId`), as for user and synthesis turns. The run's todo tools must be
+   * built with the same id as `todoScopeId`.
+   */
+  runScopeId?: string;
   abortSignal?: AbortSignal;
   /**
    * Job IDs spawned during this turn; spawn_specialist adds to it. For a

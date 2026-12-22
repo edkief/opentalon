@@ -151,7 +151,7 @@ export class LLMExecutor {
    * rather than concatenated, so the stable block's cache-control breakpoint
    * covers exactly the stable tokens.
    */
-  async getSystemPrompt(context: string = '', agentId: string = 'default', chatId?: string, statelessSpecialist: boolean = false, specialistId?: string): Promise<{ stable: string; volatile: string }> {
+  async getSystemPrompt(context: string = '', agentId: string = 'default', chatId?: string, statelessSpecialist: boolean = false, specialistId?: string, runScopeId?: string): Promise<{ stable: string; volatile: string }> {
     const sm = agentRegistry.getSoulManager(agentId);
     const agentConfig = sm.getConfig();
     const agentContent = sm.getContent();
@@ -282,7 +282,7 @@ Guidance for the \`run_shell\` tool (kept here, once, rather than repeated in ev
     // ── Volatile tail: changes step-to-step within a turn, kept out of the
     // cached stable block. Built in ./volatile-system so the same renderer can
     // be re-run per step — see makeVolatileRefresh() and #55.
-    return { stable: stableParts.join(''), volatile: await buildVolatileSystem(chatId, { specialistId: statelessSpecialist ? specialistId : undefined }) };
+    return { stable: stableParts.join(''), volatile: await buildVolatileSystem(chatId, { specialistId: statelessSpecialist ? specialistId : undefined, runScopeId }) };
   }
 
   /**
@@ -460,7 +460,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
     }
 
     const cfg = configManager.get().llm ?? {};
-    const { messages, context = '', memoryScope, chatId, threadId, tools, agentId = 'default', modelOverride, specialistId, orchestrationRunId, abortSignal, turnJobIds, userInitiated, resumeMessages, statelessSpecialist = false, supervisorContext } = options;
+    const { messages, context = '', memoryScope, chatId, threadId, tools, agentId = 'default', modelOverride, specialistId, orchestrationRunId, abortSignal, turnJobIds, userInitiated, resumeMessages, statelessSpecialist = false, supervisorContext, runScopeId } = options;
     // Groups this turn's steps and links them to the conversation rows. Generated
     // here when the caller didn't supply one, and returned on the response.
     const turnId = options.turnId ?? crypto.randomUUID();
@@ -589,7 +589,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
       ? formatDeferredToolFamilyDirectory(tools, deferredActive)
       : '';
 
-    const { stable: baseStableSystem, volatile: baseVolatileSystem } = await this.getSystemPrompt(context, agentId, chatId, statelessSpecialist, specialistId);
+    const { stable: baseStableSystem, volatile: baseVolatileSystem } = await this.getSystemPrompt(context, agentId, chatId, statelessSpecialist, specialistId, runScopeId);
     const volatileSystem = deferredFamilyDirectory
       ? `${baseVolatileSystem}\n\n${deferredFamilyDirectory}`
       : baseVolatileSystem;
@@ -698,6 +698,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
     // both see the same state; the todo-check turn rebuilds its own copy below.
     const refreshVolatile = makeVolatileRefresh(volatileSystem, chatId, deferredFamilyDirectory, {
       specialistId: statelessSpecialist ? specialistId : undefined,
+      runScopeId,
     });
 
     // A supervisor turn gets the result of each background specialist it spawned
@@ -1158,15 +1159,16 @@ You are running as a background specialist. When you need multiple sub-tasks don
       // been delivered yet; replace_final_response can update it if new results
       // are produced.
       //
-      // NOTE: `chatId` is intentionally the *main-agent* todo scope. Specialists
-      // are scoped separately (by their specialistId — see executeSpecialist and
+      // NOTE: this is intentionally the *main-agent* todo scope: the chat's, or
+      // the run's own for a scheduled run (#105). Specialists are scoped
+      // separately (by their specialistId — see executeSpecialist and
       // runScheduledTask), so this load only ever sees the main agent's own list.
       // Do not change this to pick up specialist-written todos, or background
       // specialists will leak their lists into the main agent and get re-executed
       // here. A specialist run skips the check: the chat's list is its
       // supervisor's, and the check's note speaks to a user-facing reply.
       if (chatId && !specialistId && !effectiveAbortSignal?.aborted && !cancelRequested()) {
-        const pendingList = todoManager.load(chatId);
+        const pendingList = todoManager.load(runScopeId ?? chatId);
         const pendingItems = todoManager.pendingItems(pendingList);
         // Pending todos alongside active background jobs are the EXPECTED state
         // of the delegate-and-reply pattern, not dropped work: when the jobs
@@ -1178,7 +1180,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         // getRunningJobsForChat covers 'pending' + 'running', which includes
         // jobs spawned this very turn (created as 'pending').
         const activeJobs = pendingItems.length > 0
-          ? await getRunningJobsForChat(chatId).catch(() => [])
+          ? await getRunningJobsForChat(chatId, runScopeId).catch(() => [])
           : [];
         if (pendingItems.length > 0 && activeJobs.length > 0) {
           console.log(`[LLMExecutor] Skipping todo-check: ${pendingItems.length} pending item(s) with ${activeJobs.length} background job(s) in flight — synthesis turn will resume`);
@@ -1218,7 +1220,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
           // list changed during the turn. Sending it alongside todoCheckNote's
           // freshly formatted list would show the model two contradicting
           // versions of the same list (#55), so rebuild it.
-          const todoCheckVolatile = await buildVolatileSystem(chatId);
+          const todoCheckVolatile = await buildVolatileSystem(chatId, { runScopeId });
           const todoCheckArgs = {
             model: wrapModel(todoCheckModel.model),
             messages: [

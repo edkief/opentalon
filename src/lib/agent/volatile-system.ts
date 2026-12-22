@@ -27,6 +27,12 @@ import { getRunningJobsForChat } from '../db/jobs';
 export interface VolatileScope {
   /** Set when rendering for a specialist run; its todo scope id. */
   specialistId?: string;
+  /**
+   * Set when rendering for a scheduled or heartbeat run (#105): that run's own
+   * todos and jobs, not the conversation's. The two overlap in one chat, and a
+   * user turn shown a scheduled task's list takes it for its own plan.
+   */
+  runScopeId?: string;
 }
 
 export async function buildVolatileSystem(chatId?: string, scope: VolatileScope = {}): Promise<string> {
@@ -41,13 +47,13 @@ export async function buildVolatileSystem(chatId?: string, scope: VolatileScope 
   });
   parts.push(`## Current date & time\n${localDatetime} (${timezone})`);
 
-  const todoScope = scope.specialistId ?? chatId;
+  const todoScope = scope.specialistId ?? scope.runScopeId ?? chatId;
   const todoSummary = todoScope ? todoManager.getSummary(todoScope) : '';
   if (todoSummary) parts.push(`\n\n## Active Todos\n${todoSummary}`);
 
   if (chatId && !scope.specialistId) {
     try {
-      const runningJobs = await getRunningJobsForChat(chatId);
+      const runningJobs = await getRunningJobsForChat(chatId, scope.runScopeId);
       if (runningJobs.length > 0) {
         const jobLines = runningJobs
           .map((j) => `- \`${j.id}\` (${j.status}): ${j.taskDescription?.split('\n')[0]?.slice(0, 80) ?? 'task'}`)

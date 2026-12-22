@@ -1,6 +1,6 @@
 import { db, pgClient } from './index';
 import { jobs, specialistRuns } from './schema';
-import { eq, inArray, and } from 'drizzle-orm';
+import { eq, inArray, and, isNull } from 'drizzle-orm';
 import type { Job, NewJob } from './schema';
 import { configManager } from '../config';
 
@@ -73,9 +73,18 @@ export async function getRunningJobs(): Promise<Job[]> {
   return db.select().from(jobs).where(inArray(jobs.status, ['pending', 'running']));
 }
 
-export async function getRunningJobsForChat(chatId: string): Promise<Job[]> {
+/**
+ * The jobs in flight for one owner in a chat (#105): the scheduled run named by
+ * `runScopeId`, or the conversation itself when it is omitted. Never both, since
+ * the two overlap and each would take the other's work for its own.
+ */
+export async function getRunningJobsForChat(chatId: string, runScopeId?: string): Promise<Job[]> {
   return db.select().from(jobs)
-    .where(and(eq(jobs.chatId, chatId), inArray(jobs.status, ['pending', 'running'])));
+    .where(and(
+      eq(jobs.chatId, chatId),
+      inArray(jobs.status, ['pending', 'running']),
+      runScopeId ? eq(jobs.runScopeId, runScopeId) : isNull(jobs.runScopeId),
+    ));
 }
 
 export async function getMaxStepsJobs(): Promise<Job[]> {
@@ -212,6 +221,7 @@ export async function createResumedJob(
     maxStepsUsed: steps,
     userGuidance: userGuidance ?? null,
     resumeCount: (originalJob.resumeCount ?? 0) + 1,
+    runScopeId: originalJob.runScopeId,
   });
   return id;
 }

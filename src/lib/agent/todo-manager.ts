@@ -77,6 +77,15 @@ class TodoManager {
     }
   }
 
+  /** Hands a list over to another scope, replacing any list there. No-op without one. */
+  move(from: string, to: string): void {
+    try {
+      fs.renameSync(this.filePath(from), this.filePath(to));
+    } catch {
+      // nothing to hand over
+    }
+  }
+
   /** Returns a markdown summary for system prompt injection, or '' if no list. */
   getSummary(chatId: string): string {
     const list = this.load(chatId);
