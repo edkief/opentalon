@@ -47,11 +47,21 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
 
   // For specialist jobs, get maxStepsUsed from the job record
   let maxStepsOverride: number | undefined = data.maxSteps;
+  // Scheduled and heartbeat runs own their todo list and background jobs (#105).
+  // They overlap with the chat's user turns, and sharing the chat's list made each
+  // take the other's plan for its own. A synthesis turn carries on the
+  // conversation, so it keeps the chat's state. A specialist's todos are scoped by
+  // its own id; it only passes its spawner's run scope on to the jobs it spawns.
+  const ownRunScopeId = !specialistId && !isSynthesisTurn ? crypto.randomUUID() : undefined;
+  let runScopeId = ownRunScopeId;
+  // A run stopped at its step limit keeps its list for the run that resumes it (#86).
+  let keepTodos = false;
   if (specialistId) {
     const job = await getJobById(specialistId);
     if (job?.maxStepsUsed) {
       maxStepsOverride = job.maxStepsUsed;
     }
+    runScopeId = job?.runScopeId ?? undefined;
   }
 
   const runTask = async (): Promise<void> => {
@@ -67,7 +77,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
     // up front so (a) the orchestration record links to the turn viewer and
     // (b) the executor keys its steps under the same id. Specialist jobs keep
     // their existing behaviour (turnId = the parent turn that spawned them).
-    const runTurnId = runId ? (turnId ?? crypto.randomUUID()) : undefined;
+    const runTurnId = runId ? (turnId ?? ownRunScopeId ?? crypto.randomUUID()) : undefined;
     // Conversation turn id for main-agent runs (cron + heartbeat + synthesis).
     // Generated up front so the user-side row can be written BEFORE the LLM
     // runs — otherwise the whole turn only lands in history once it finishes
@@ -166,7 +176,8 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           // specialistId) so two specialists in the same chat, or a specialist
           // and the main agent, never clobber each other's todos — mirrors the
           // scoping executeSpecialist applies for the sync/inline spawn path.
-          ...(specialistId ? { todoScopeId: specialistId } : {}),
+          // A scheduled run's list is its own as well (#105).
+          todoScopeId: specialistId ?? ownRunScopeId,
         })),
         getRegisteredTools({ sendApprovalRequest }),
         getSkillsSummary(),
@@ -239,7 +250,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
     // for sub-agent spawning use mozart's own config, not the config of whoever
     // originally spawned mozart.
     const tools: ToolSet = canSpawn
-      ? { ...baseTools, ...createSpecialistTools(1, baseTools, chatId, activeAgent, specialistId, undefined, turnId, undefined, sendApprovalRequest) }
+      ? { ...baseTools, ...createSpecialistTools(1, baseTools, chatId, activeAgent, specialistId, undefined, turnId, undefined, sendApprovalRequest, runScopeId) }
       : baseTools;
 
     // A resumed scheduled run (#86) picks up from the run that stopped at its
@@ -249,6 +260,8 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
       const prevRun = await getSpecialistRun(resumeOfRunId).catch(() => null);
       if (prevRun?.turnId) {
         history = buildResumeHistory(await getTurnMessages(prevRun.turnId).catch(() => []));
+        // The stopped run's scope is its turn id; take its todo list over.
+        if (ownRunScopeId) todoManager.move(prevRun.turnId, ownRunScopeId);
       }
     }
 
@@ -333,6 +346,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           maxSteps: maxStepsOverride,
           specialistId,
           orchestrationRunId: runId,
+          runScopeId,
           turnId: runTurnId ?? convTurnId,
           statelessSpecialist: isStatelessSpecialist,
           // A pi agent's run (#93) is gated as the native tools are: cron and heartbeat approve.
@@ -462,6 +476,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
     } else {
       if (hitMaxSteps) {
         if (runId) {
+          keepTodos = true;
           // canResume is false: cron runs have no DB job record, so the
           // dashboard's Resume button (which calls /api/specialist/resume) must
           // not be offered. They resume from the Telegram keyboard below (#86).
@@ -565,7 +580,13 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
 
   // Scheduled, heartbeat and synthesis turns read and write the transcript:
   // they keep the chat's default lane.
-  enqueueForChat(chatId, runTask);
+  enqueueForChat(chatId, async () => {
+    try {
+      await runTask();
+    } finally {
+      if (ownRunScopeId && !keepTodos) todoManager.clear(ownRunScopeId);
+    }
+  });
 }
 
 /**

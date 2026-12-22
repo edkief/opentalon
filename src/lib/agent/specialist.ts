@@ -548,6 +548,8 @@ export function createSpecialistTools(
   // The channel's approval callback, handed to harness-backed specialists for
   // their gated tool calls (#70). Native specialists inherit it via availableTools.
   sendApprovalRequest?: ApprovalCallback,
+  // The scheduled run the spawned jobs work for (#105); unset for the conversation.
+  runScopeId?: string,
 ): ToolSet {
   const isInsideBackgroundTask = !!currentSpecialistId;
 
@@ -682,7 +684,7 @@ export function createSpecialistTools(
         });
 
         // Create job record so the dashboard and resume flow work.
-        await createJob({ chatId, status: 'running', taskDescription: enrichedDescription }, specialistId);
+        await createJob({ chatId, status: 'running', taskDescription: enrichedDescription, runScopeId }, specialistId);
 
         // Build the inline execution promise. We don't await it here.
         const promise: Promise<string> = (async () => {
@@ -786,6 +788,7 @@ export function createSpecialistTools(
         chatId,
         status: 'pending',
         taskDescription: enrichedDescription,
+        runScopeId,
       }, specialistId);
 
       turnJobIds?.add(specialistId);

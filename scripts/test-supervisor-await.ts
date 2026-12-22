@@ -119,7 +119,7 @@ async function slotTests(): Promise<void> {
     const task = read('src/lib/telegram/scheduled-task.ts');
     ok('a specialist run takes a slot', /if \(specialistId\) \{[\s\S]{0,700}void specialistSlots\(\)\.run\(async \(\) => \{/.test(task));
     ok('it re-checks the job before running', /const job = await getJobById\(specialistId\)[\s\S]{0,200}job\.status !== 'pending' && job\.status !== 'running'/.test(task));
-    ok('other runs keep the chat lane', task.includes('enqueueForChat(chatId, runTask);'));
+    ok('other runs keep the chat lane', /enqueueForChat\(chatId, async \(\) => \{\s*try \{\s*await runTask\(\);/.test(task));
     ok('enqueueForChat is no longer used for specialists', (task.match(/enqueueForChat\(/g) ?? []).length === 1);
 
     const scheduler = read('src/lib/scheduler/index.ts');
