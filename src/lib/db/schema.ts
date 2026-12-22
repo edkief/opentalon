@@ -89,6 +89,9 @@ export const conversations = pgTable(
     // agent stops seeing them as context while the data is retained for
     // analytics/troubleshooting.
     active: boolean('active').default(true).notNull(),
+    // Replaced in the prompt by a summary row (#110). Unlike an archived row it
+    // still belongs to the conversation, so history search keeps finding it.
+    compacted: boolean('compacted').default(false).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => {
