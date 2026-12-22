@@ -39,6 +39,8 @@ Background results (#101): each is used **once**. A job that finishes while its 
 
 Waiting (#103): a supervisor turn also has `await_specialists` for the jobs it spawned this turn (`agent/supervisor-await.ts`). It waits at most `llm.supervisorAwaitMaxMs` (default 10 min; `timeout_seconds` can only shorten it), ends on graceful or force `/cancel`, and consumes what it returns (the job leaves `turnJobIds`). Unfinished jobs stay owed and the output starts with `Still running`, which the loop breaker treats as a poll. The chat waits meanwhile. Background specialists never take a chat lane: they run in process-wide slots (`concurrency/specialist-slots.ts`), uncapped unless `llm.maxConcurrentSpecialists` is set (read per job; 1 is honoured), so a waiting turn can never sit in front of its own specialist.
 
+Run scope (#105): scheduled and heartbeat runs overlap with the chat's user turns, so each owns its todo list and background jobs through a `runScopeId` (its turn id; `ChatOptions.runScopeId`, `jobs.run_scope_id`). No scope means the conversation: user and synthesis turns use the chat's list and only see jobs with a null scope. Never read todos or running jobs by `chatId` alone for a run that may be scheduled. The list is deleted when the run ends, except after a step-limit stop, where the resumed run takes it over.
+
 ### Agents
 
 Each agent has `agents/<id>/AGENT.md` (`## Identity` / `## Soul`), a model with fallback chain, a tool allowlist, a RAG toggle, and `agent.yml` with `executor`: `native` (default, AI SDK loop) or `pi`.
@@ -109,7 +111,7 @@ The pi adapter is vendored from edkief/ralph; keep each file's provenance header
 
 Tests: `test:pi-translate`, `test:pi-session`, `test:pi-task`, `test:pi-gate`, `test:agent-executor`, `test:harness-steps`, `test:harness-chat` (fixtures and `fake-pi.mjs` in `scripts/fixtures/pi/`). Real pi smoke test: `pnpm pi:smoke "<prompt>"`. New pi version: re-record fixtures (`scripts/fixtures/pi/README.md`) and widen `PI_VERSION_RANGE`.
 
-Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:turn-data-db` (needs a migrated Postgres in `DATABASE_URL`, else skips).
+Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:todo-loop` (todo refresh and run-scope isolation; run without `DATABASE_URL`), `test:turn-data-db` and `test:run-scope-db` (need a migrated Postgres in `DATABASE_URL`, else skip).
 
 ## Configuration
 
