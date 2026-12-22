@@ -138,9 +138,9 @@ async function main(): Promise<void> {
     const entry = source.slice(source.indexOf('export async function executeTurn'), source.indexOf('async function runTurn'));
     const body = source.slice(source.indexOf('async function runTurn'));
     eq('executeTurn runs the turn on the user lane',
-      /await enqueueForTurn\(key, \(\) => runTurn\(.*\), 'user'\)/.test(entry), true);
+      /await enqueueForTurn\(key, async \(\) => \{[^}]*await runTurn\([\s\S]*\}, 'user'\);/.test(entry), true);
     eq('history is loaded inside the queued turn, not before it',
-      [entry.includes('getConversationHistory'), body.includes('getConversationHistory')], [false, true]);
+      [entry.includes('loadTurnHistory'), body.includes('loadTurnHistory')], [false, true]);
     eq('every transcript write in the turn is awaited',
       [(body.match(/addMessage\(/g) ?? []).length, (body.match(/await addMessage\(/g) ?? []).length], [3, 3]);
     const inbound = source.slice(source.indexOf('async function handleInbound'), source.indexOf('export async function executeTurn'));
