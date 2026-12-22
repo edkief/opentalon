@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { db } from './index';
 import { conversationSteps, conversations, type NewConversation } from './schema';
-import { and, asc, count, desc, eq } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import { emitConversationMessage, emitStep } from '../agent/log-bus';
 import { pgSafe, pgSafeText } from './pg-safe';
 
@@ -117,6 +117,15 @@ function dbCause(error: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+/** Rows that are sent to the model: neither archived nor replaced by a summary (#110). */
+const inPrompt = (chatId: string, agentId: string) =>
+  and(
+    eq(conversations.chatId, chatId),
+    eq(conversations.agentId, agentId),
+    eq(conversations.active, true),
+    eq(conversations.compacted, false),
+  );
+
 export async function getConversationHistory(
   chatId: string,
   agentId: string,
@@ -126,14 +135,8 @@ export async function getConversationHistory(
     const messages = await db
       .select()
       .from(conversations)
-      .where(
-        and(
-          eq(conversations.chatId, chatId),
-          eq(conversations.agentId, agentId),
-          eq(conversations.active, true),
-        ),
-      )
-      .orderBy(desc(conversations.createdAt))
+      .where(inPrompt(chatId, agentId))
+      .orderBy(desc(conversations.createdAt), desc(conversations.id))
       .limit(limit);
 
     // Return in chronological order (oldest first)
@@ -142,6 +145,82 @@ export async function getConversationHistory(
     console.error('[DB] Failed to get conversation history:', error);
     return [];
   }
+}
+
+export type HistoryRow = typeof conversations.$inferSelect;
+
+/** Every row a compaction has to account for, oldest first. Throws, unlike {@link getConversationHistory}. */
+export async function getRowsToCompact(chatId: string, agentId: string): Promise<HistoryRow[]> {
+  return db
+    .select()
+    .from(conversations)
+    .where(inPrompt(chatId, agentId))
+    .orderBy(asc(conversations.createdAt), asc(conversations.id));
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Makes a `/new` or `/reset` and a compaction of the same chat take turns.
+ * Without it, a clear that waits on the compaction's row locks would not see the
+ * summary row inserted meanwhile, and leave it behind in the new conversation.
+ */
+const lockChatHistory = (tx: Tx, chatId: string) =>
+  tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`history:${chatId}`}))`);
+
+export interface SummaryRow {
+  chatId: string;
+  threadId: string;
+  agentId: string;
+  content: string;
+  tokens?: Parameters<typeof addMessage>[6];
+}
+
+/**
+ * Replaces `rows` (the oldest part of a history) with one summary row, in one
+ * transaction. Returns false, changing nothing, when any of them is no longer in
+ * the prompt: the conversation was cleared while the summary was being written.
+ */
+export async function replaceWithSummary(
+  rows: readonly Pick<HistoryRow, 'id' | 'createdAt'>[],
+  summary: SummaryRow,
+): Promise<boolean> {
+  const { chatId, threadId, agentId, tokens } = summary;
+  const content = pgSafeText(summary.content);
+  // History is ordered by time. Just before the last row it replaces puts the
+  // summary ahead of everything kept, including messages that arrived meanwhile.
+  const createdAt = new Date(rows[rows.length - 1].createdAt.getTime() - 1);
+
+  const inserted = await db.transaction(async (tx) => {
+    await lockChatHistory(tx, chatId);
+    const ids = rows.map((r) => r.id);
+    const current = await tx
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(and(inPrompt(chatId, agentId), inArray(conversations.id, ids)))
+      .for('update');
+    if (current.length !== ids.length) return undefined;
+
+    await tx.update(conversations).set({ compacted: true }).where(inArray(conversations.id, ids));
+    const [row] = await tx
+      .insert(conversations)
+      .values({ chatId, threadId, agentId, messageId: 0, role: 'user', content, createdAt, ...tokens })
+      .returning({ id: conversations.id });
+    return row;
+  });
+  if (!inserted) return false;
+
+  emitConversationMessage({
+    id: randomUUID(),
+    rowId: inserted.id,
+    chatId,
+    agentId,
+    messageId: 0,
+    role: 'user',
+    content,
+    createdAt: createdAt.toISOString(),
+  });
+  return true;
 }
 
 /** A turn's active rows (user, assistant with its `parts`), oldest first. */
@@ -158,16 +237,19 @@ export async function getTurnMessages(turnId: string): Promise<NewConversation[]
 // analytics/troubleshooting and the Thought Stream history.
 export async function clearConversationForAgent(chatId: string, agentId: string): Promise<void> {
   try {
-    await db
-      .update(conversations)
-      .set({ active: false })
-      .where(
-        and(
-          eq(conversations.chatId, chatId),
-          eq(conversations.agentId, agentId),
-          eq(conversations.active, true),
-        ),
-      );
+    await db.transaction(async (tx) => {
+      await lockChatHistory(tx, chatId);
+      await tx
+        .update(conversations)
+        .set({ active: false })
+        .where(
+          and(
+            eq(conversations.chatId, chatId),
+            eq(conversations.agentId, agentId),
+            eq(conversations.active, true),
+          ),
+        );
+    });
   } catch (error) {
     console.error('[DB] Failed to clear conversation:', error);
   }
@@ -175,10 +257,13 @@ export async function clearConversationForAgent(chatId: string, agentId: string)
 
 export async function clearConversation(chatId: string): Promise<void> {
   try {
-    await db
-      .update(conversations)
-      .set({ active: false })
-      .where(and(eq(conversations.chatId, chatId), eq(conversations.active, true)));
+    await db.transaction(async (tx) => {
+      await lockChatHistory(tx, chatId);
+      await tx
+        .update(conversations)
+        .set({ active: false })
+        .where(and(eq(conversations.chatId, chatId), eq(conversations.active, true)));
+    });
   } catch (error) {
     console.error('[DB] Failed to clear conversation for chat:', error);
   }
@@ -202,7 +287,7 @@ export interface LastTurnContextSize {
    * `conversation_steps.inputTokens`.
    */
   tokens: number | null;
-  /** Number of active history rows currently in the conversation. */
+  /** Number of history rows currently sent to the model. */
   messageCount: number;
 }
 
@@ -235,13 +320,7 @@ export async function getLastTurnContextSize(
       db
         .select({ value: count() })
         .from(conversations)
-        .where(
-          and(
-            eq(conversations.chatId, chatId),
-            eq(conversations.agentId, agentId),
-            eq(conversations.active, true),
-          ),
-        ),
+        .where(inPrompt(chatId, agentId)),
     ]);
 
     return {

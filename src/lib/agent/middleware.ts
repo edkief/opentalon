@@ -166,9 +166,18 @@ export function planCompaction(
   return { count, previous, freed };
 }
 
+export interface ToolCompressionOptions extends Partial<CompactionLimits> {
+  /**
+   * How many of the prompt's first tool messages come from earlier turns. They
+   * are already capped for replay (#85) and never changed here: trimming them a
+   * little more would rewrite history the next turn sends in full again (#110).
+   */
+  replayed?: number;
+}
+
 export function createToolCompressionMiddleware(
   chatId?: string,
-  overrides: Partial<CompactionLimits> = {},
+  { replayed = 0, ...overrides }: ToolCompressionOptions = {},
 ): LanguageModelMiddleware {
   return {
     specificationVersion: 'v3',
@@ -189,6 +198,7 @@ export function createToolCompressionMiddleware(
       for (let i = 0; i < prompt.length; i++) {
         if (prompt[i].role === 'tool') toolIndices.push(i);
       }
+      toolIndices.splice(0, replayed);
 
       if (toolIndices.length === 0) return params;
 
@@ -198,6 +208,7 @@ export function createToolCompressionMiddleware(
           .map((part) => extractText(part.output).length));
       const plan = planCompaction(lengths, limits);
       const compacted = new Set(toolIndices.slice(0, plan.count));
+      const own = new Set(toolIndices);
       if (plan.freed !== undefined && limits.compactChars > 0) {
         const first = lengths.findIndex((parts, k) => k >= plan.previous && parts.some((n) => n > limits.headChars));
         console.log(
@@ -216,7 +227,7 @@ export function createToolCompressionMiddleware(
       let modified = false;
       const newPrompt = await Promise.all(
         prompt.map(async (msg, idx) => {
-          if (msg.role !== 'tool') return msg;
+          if (msg.role !== 'tool' || !own.has(idx)) return msg;
 
           const isCompacted = compacted.has(idx);
           const limit = isCompacted ? limits.headChars : limits.maxChars;
@@ -250,9 +261,9 @@ export function createToolCompressionMiddleware(
 export function wrapModelWithToolCompression(
   model: LanguageModel,
   chatId?: string,
-  overrides?: Partial<CompactionLimits>,
+  options?: ToolCompressionOptions,
 ): LanguageModel {
-  return wrapLanguageModel({ model: model as Parameters<typeof wrapLanguageModel>[0]['model'], middleware: createToolCompressionMiddleware(chatId, overrides) }) as LanguageModel;
+  return wrapLanguageModel({ model: model as Parameters<typeof wrapLanguageModel>[0]['model'], middleware: createToolCompressionMiddleware(chatId, options) }) as LanguageModel;
 }
 
 /**

@@ -1,6 +1,7 @@
 import type { ApprovalCallback } from '../tools/types';
 import type { GenerateTextResult, ModelMessage, ToolSet } from 'ai';
 import type { MemoryScope } from '../memory';
+import type { CompactionBasis } from './compaction-plan';
 
 export interface Message {
   role: 'user' | 'assistant' | 'system';
@@ -169,7 +170,7 @@ export interface GenerationResult {
 }
 
 export type ChatResponse =
-  | { type: 'text'; text: string; /** Absent when the turn was force-cancelled — no generation completed. */ result?: GenerationResult; provider?: string; hitMaxSteps?: boolean; maxStepsUsed?: number; turnId?: string; responseMessages?: ModelMessage[]; cancelled?: boolean }
+  | { type: 'text'; text: string; /** Absent when the turn was force-cancelled — no generation completed. */ result?: GenerationResult; provider?: string; hitMaxSteps?: boolean; maxStepsUsed?: number; turnId?: string; responseMessages?: ModelMessage[]; cancelled?: boolean; /** For compactAfterTurn, once the reply is stored. Absent for turns that never compact. */ compaction?: CompactionBasis }
   | { type: 'error'; error: string };
 
 /** Narrow helper — true when the response has a final text */

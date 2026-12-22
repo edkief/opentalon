@@ -63,7 +63,7 @@ console.log('\nsource invariants');
   eq('a turn this process is already running is not recovered as well',
     /filter\(\(row\) => !liveTurnIds\.has\(row\.turnId\)\)/.test(pendingTurns), true);
   eq('a turn that never started gets its user row',
-    queued.indexOf("role === 'user'") > 0 && queued.indexOf("role === 'user'") < queued.indexOf('getConversationHistory('), true);
+    queued.indexOf("role === 'user'") > 0 && queued.indexOf("role === 'user'") < queued.indexOf('loadTurnHistory('), true);
 }
 
 console.log(`\n${failed === 0 ? '[OK]' : '[FAIL]'} ${passed} passed, ${failed} failed`);

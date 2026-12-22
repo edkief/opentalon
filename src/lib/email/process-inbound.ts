@@ -14,7 +14,7 @@ import { convert as htmlToText } from 'html-to-text';
 import { llmExecutor } from '../agent';
 import { schedulerService } from '../scheduler';
 import { ensureThread } from '../threads';
-import { addMessage, getConversationHistory, getActiveAgent } from '../db';
+import { addMessage, getActiveAgent } from '../db';
 import { getPendingUserInputsByChatId, resolveUserInput } from '../db/user-inputs';
 import {
   recordEmailMessage,
@@ -39,6 +39,7 @@ import {
   allParticipantsAllowed,
 } from './address';
 import { getEmailConfig, ownAddresses, type ResolvedEmailConfig } from './config';
+import { compactAfterTurn, loadTurnHistory } from '../agent/compactor';
 import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 
 /** Coerce mailparser's references (string | string[] | undefined) into a list. */
@@ -233,7 +234,7 @@ async function runLlmTurn(args: {
 
   const [tools, history, skillsSummary] = await Promise.all([
     buildEmailTools(chatId, scope, turnJobIds, turnId),
-    getConversationHistory(chatId, activeAgent, 20),
+    loadTurnHistory(chatId, activeAgent),
     getSkillsSummary(),
   ]);
 
@@ -297,6 +298,9 @@ async function runLlmTurn(args: {
     schedulerService
       .sendHistoryGistJob({ turnId: response.turnId ?? turnId, scope })
       .catch((err) => console.error('[History] Failed to enqueue gist job:', err));
+
+    // Not awaited: the reply is out, and the thread's next turn waits for it in loadTurnHistory.
+    void compactAfterTurn({ chatId, threadId, agentId: activeAgent, basis: response.compaction });
   } catch (err) {
     console.error(`[email] Processing failed (chat ${chatId}):`, err);
     // Sender is whitelisted here (we passed the whitelist guard), so a courtesy

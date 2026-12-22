@@ -1,6 +1,7 @@
 import type { Context } from 'grammy';
 import { InlineKeyboard } from 'grammy';
 import { turnCancellation, type TurnCancelMode } from '../../agent/cancellation';
+import { stopCompaction } from '../../agent/compactor';
 import { isOwner } from '../state';
 
 const NOTHING_RUNNING = "💤 Nothing running to cancel.";
@@ -39,7 +40,7 @@ export async function handleCancelCommand(ctx: Context): Promise<void> {
   const outcome = turnCancellation.request(chatId, mode);
 
   if (outcome.status === 'none') {
-    await ctx.reply(NOTHING_RUNNING);
+    await ctx.reply(stopCompaction(chatId) ? '⏹ Stopping the compaction. Your history is unchanged.' : NOTHING_RUNNING);
     return;
   }
 

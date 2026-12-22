@@ -15,6 +15,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { agentRegistry } from '../src/lib/soul';
 import { getBuiltInTools, getRegisteredTools, getWorkspaceDir } from '../src/lib/tools';
 import { getConversationHistory, addMessage, clearConversationForAgent } from '../src/lib/db';
+import { HISTORY_ROW_CAP } from '../src/lib/agent/compaction-plan';
 import { buildVolatileSystem } from '../src/lib/agent/volatile-system';
 import { llmExecutor } from '../src/lib/agent';
 import { logBus } from '../src/lib/agent/log-bus';
@@ -248,7 +249,7 @@ async function main() {
 
   // Load existing DB history so the session is resumable across restarts
   try {
-    const rows = await getConversationHistory(chatId, agentId, 20);
+    const rows = await getConversationHistory(chatId, agentId, HISTORY_ROW_CAP);
     state.history = rows.map(r => ({ role: r.role as Message['role'], content: r.content }));
     if (state.history.length > 0) {
       console.log(paint(c.dim, `\nLoaded ${state.history.length} message(s) from previous session. /reset to clear.\n`));

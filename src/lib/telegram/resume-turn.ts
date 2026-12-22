@@ -11,7 +11,6 @@ import { getBuiltInTools, getRegisteredTools, getWorkspaceDir, getSkillsSummary 
 import { getTurnMessages } from '../db/conversation';
 import {
   addMessage,
-  getConversationHistory,
   clearPendingTurn,
   incrementTurnAttempts,
   getInflightTurns,
@@ -27,6 +26,9 @@ import { planRecovery } from './recovery-plan';
 import { IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS } from './format';
 import { sendToChat, getBot } from './send';
 import { createChatApprover } from '../channels/approval';
+import { compactAfterTurn, loadTurnHistory } from '../agent/compactor';
+import type { CompactionBasis } from '../agent/compaction-plan';
+import { telegramCompactionReporter } from './compaction-notice';
 import { dispatchTurnSpecialists } from '../agent/specialist-batch';
 
 /**
@@ -124,6 +126,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
     // as they finish, and the rest go to synthesis after the reply is stored
     // (#101). Without a set, spawned results were never delivered at all.
     const turnJobIds = new Set<string>();
+    let basis: CompactionBasis | undefined;
     try {
       // A message still waiting for its turn when the process died (#99) was
       // recorded but never reached the transcript.
@@ -134,7 +137,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
 
       // Prior conversation, excluding THIS turn's rows — the user message is
       // re-added below and any partial assistant text was never persisted.
-      const historyRows = await getConversationHistory(chatId, agentId, 20);
+      const historyRows = await loadTurnHistory(chatId, agentId);
       const history: Message[] = historyRows
         .filter((m) => m.turnId !== turnId)
         .map((m) => ({
@@ -200,6 +203,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
       // so a crash mid-resume is itself recoverable on the next startup.
       await clearPendingTurn(turnId);
       console.log(`[ResumeTurn] Turn ${turnId} resumed and delivered.`);
+      basis = response.compaction;
     } catch (err) {
       // Leave the pending row in place: a transient failure gets another attempt
       // on the next restart (bounded by resumeTurnsMaxAttempts above).
@@ -207,6 +211,7 @@ export async function resumeTurn(pending: PendingTurn): Promise<void> {
     } finally {
       await dispatchTurnSpecialists({ chatId, agentId, turnJobIds, originalRequest: userContent });
     }
+    await compactAfterTurn({ chatId, threadId, agentId, basis, reporter: telegramCompactionReporter(chatId) });
   }, 'user');
 }
 

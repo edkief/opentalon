@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { llmExecutor } from '@/lib/agent';
 import { isChatText } from '@/lib/agent/types';
-import { addMessage, getConversationHistory, getActiveAgent } from '@/lib/db';
+import { addMessage, getActiveAgent } from '@/lib/db';
 import type { Message } from '@/lib/agent/types';
 import { buildTurnParts } from '@/lib/agent/turn-parts';
 import { extractUsage } from '@/lib/agent/usage';
 import { getBuiltInTools, getRegisteredTools, getWorkspaceDir, getSkillsSummary } from '@/lib/tools';
 import { applyAgentToolFilter } from '@/lib/tools/apply-agent-filter';
 import { createSpecialistTools } from '@/lib/agent/specialist';
+import { compactAfterTurn, loadTurnHistory } from '@/lib/agent/compactor';
 import { dispatchTurnSpecialists } from '@/lib/agent/specialist-batch';
 import { resolveApproval } from '@/lib/agent/hitl';
 import { agentRegistry } from '@/lib/soul';
@@ -135,7 +136,7 @@ export async function POST(req: NextRequest) {
 
     const [tools, history, skillsSummary] = await Promise.all([
       buildWebTools(chatId, threadId, agentId, turnJobIds, turnId),
-      getConversationHistory(chatId, agentId, 20),
+      loadTurnHistory(chatId, agentId),
       getSkillsSummary(),
     ]);
 
@@ -176,6 +177,9 @@ export async function POST(req: NextRequest) {
       ...extractUsage(response.result?.totalUsage ?? response.result?.usage),
       model: response.provider,
     }, response.turnId ?? turnId, buildTurnParts(response.responseMessages));
+
+    // Not awaited: the reply goes out now, and the next turn waits for it in loadTurnHistory.
+    void compactAfterTurn({ chatId, threadId, agentId, basis: response.compaction });
 
     return NextResponse.json({ text: response.text, chatId, threadId });
   } catch (error) {

@@ -41,6 +41,8 @@ Waiting (#103): a supervisor turn also has `await_specialists` for the jobs it s
 
 Append-only turns (#107): model servers cache a prompt by its prefix, so within a turn each step must send the previous step's messages unchanged plus new ones. The system prompt is fixed for the turn. The clock, todos and running jobs (`agent/volatile-system.ts`) are prepended to the last user message, then repeated in a note at the end when they change (or after 10 minutes); the newest note replaces the older ones, which stay. Notes are user messages, because the Anthropic and Google adapters reject later system messages. The two exceptions: old tool results are compacted in bulk, once that frees `llm.toolResultCompactChars` (`planCompaction` in `agent/middleware.ts`), and `load_tools` still changes the tool list (#108).
 
+History and compaction (#110): between turns, history only grows at the end too. `loadTurnHistory` (`agent/compactor.ts`) loads every row not marked `conversations.compacted`; never window or edit older messages per turn. Once the prompt the *next* turn would start from (`nextPromptTokens` in `agent/compaction-plan.ts`: this turn's first step plus what it adds to the history, not its last step) reaches `llm.compaction.triggerTokens`, `compactAfterTurn` replaces the older turns with one summary row and keeps the newest turns word for word. The summary is asked for as a continuation of the turn's own prompt (same system, tools and model, so it is a cache hit); if that fails, by a separate request on `llm.auxModel`. Only the rows it was made from are marked, in the same transaction as the insert, so a failure, a `/new` or a message arriving meanwhile loses nothing. Compacted rows stay `active` and searchable. Telegram runs it inside the turn's place on the `user` lane, after the reply and after the recovery record is cleared, so messages sent before it ends wait for it; web and email run it unawaited and `loadTurnHistory` waits. `/cancel`, `/new` and `/reset` stop it. One per chat and agent (`claimCompaction`, #62), `/compact` included. Not for embed (`historyLimit`) or pi agents. In-turn tool-result trimming skips replayed history (`replayed` in `agent/middleware.ts`).
+
 Run scope (#105): scheduled and heartbeat runs overlap with the chat's user turns, so each owns its todo list and background jobs through a `runScopeId` (its turn id; `ChatOptions.runScopeId`, `jobs.run_scope_id`). No scope means the conversation: user and synthesis turns use the chat's list and only see jobs with a null scope. Never read todos or running jobs by `chatId` alone for a run that may be scheduled. The list is deleted when the run ends, except after a step-limit stop, where the resumed run takes it over.
 
 ### Agents
@@ -76,6 +78,7 @@ An agent with `executor: pi` runs **every** turn in pi (requires `harness.pi.ena
 | `agent/specialist.ts` | Spawns specialists (sync, or async via pg-boss) |
 | `agent/turn-deliveries.ts`, `agent/specialist-batch.ts` | Mid-turn delivery of finished background jobs; batching and dispatch of the rest to a synthesis turn (prompt in `synthesis-prompt.ts`) |
 | `agent/turn-notes.ts`, `agent/volatile-system.ts` | Append-only mid-turn notes (#107) and the turn state they report (#55) |
+| `agent/compactor.ts`, `agent/compaction-plan.ts` | Automatic compaction and `/compact` (#110): when, how much, the summary call, one at a time. The chat notice is `telegram/compaction-notice.ts` |
 | `agent/turn-parts.ts` | `buildTurnParts` stores tool calls/results on the assistant row (`conversations.parts`); `toModelMessages` replays them. Replay capped (#85): 2,000 chars per output, 20,000 per turn, newest first; cuts are marked and call/result pairs stay matched. Stored row keeps everything |
 | `agent/harness-steps.ts` | `HarnessStepFolder`: one `StepEvent` per model call; retry/compaction/failure/abort become marker steps (finishReason `retry`/`compaction`/`error`/`aborted`); gate decisions land on the tool call as `permission` |
 | `db/pg-safe.ts` | `pgSafe`/`pgSafeText` replace NUL bytes and unpaired surrogates with U+FFFD before every `conversations`/`conversation_steps` write; `truncateText` never splits a surrogate pair (#83) |
@@ -114,7 +117,7 @@ The pi adapter is vendored from edkief/ralph; keep each file's provenance header
 
 Tests: `test:pi-translate`, `test:pi-session`, `test:pi-task`, `test:pi-gate`, `test:agent-executor`, `test:harness-steps`, `test:harness-chat` (fixtures and `fake-pi.mjs` in `scripts/fixtures/pi/`). Real pi smoke test: `pnpm pi:smoke "<prompt>"`. New pi version: re-record fixtures (`scripts/fixtures/pi/README.md`) and widen `PI_VERSION_RANGE`.
 
-Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:prompt-prefix` (pure; consecutive steps only add to the prompt, checked on real adapters' request bodies), `test:todo-loop` (state notes and run-scope isolation; run without `DATABASE_URL`), `test:turn-data-db` and `test:run-scope-db` (need a migrated Postgres in `DATABASE_URL`, else skip).
+Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:turn-data` (pure), `test:prompt-prefix` (pure; consecutive steps only add to the prompt, checked on real adapters' request bodies), `test:compaction` (pure; history stability across turns, trigger, failures, concurrency), `test:compaction-db` (needs a migrated Postgres, else skips), `test:todo-loop` (state notes and run-scope isolation; run without `DATABASE_URL`), `test:turn-data-db` and `test:run-scope-db` (need a migrated Postgres in `DATABASE_URL`, else skip).
 
 ## Configuration
 
@@ -128,6 +131,11 @@ llm:
   synthesisMaxSteps: 10             # step cap of a synthesis turn (background results after the reply)
   supervisorAwaitMaxMs: 600000      # longest one supervisor await_specialists call blocks
   toolResultCompactChars: 32000     # compact old tool results in bulk, once that frees this many chars; 0 = each as it leaves toolResultWindow
+  compaction:                       # summarise older messages of a long chat (#110)
+    enabled: true
+    triggerTokens: 150000           # size of the prompt the next turn would start from
+    keepRecentTokens: 12000         # newest turns kept word for word
+    modelTriggerTokens: { "provider/model": 90000 }  # optional lower limits; the lowest among an agent's models applies
   maxConcurrentSpecialists: 2       # optional process-wide cap on background specialists; unset = no cap
   pricing:                          # USD per 1M tokens, keyed "provider/model"
     "anthropic/claude-sonnet-4-5": { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 }

@@ -1,7 +1,7 @@
 import type { Context } from 'grammy';
 import { llmExecutor } from '../agent';
 import { schedulerService } from '../scheduler';
-import { addMessage, getConversationHistory, getActiveAgent, recordPendingTurn, clearPendingTurn } from '../db';
+import { addMessage, getActiveAgent, recordPendingTurn, clearPendingTurn } from '../db';
 import { enqueueForTurn, hasQueuedTurn } from '../concurrency/turn-queue';
 import { ensureThread, telegramThread } from '../threads';
 import { configManager } from '../config';
@@ -11,7 +11,10 @@ import { isChatText } from '../agent/types';
 import type { Message, MessageImage } from '../agent/types';
 import { buildTurnParts } from '../agent/turn-parts';
 import { extractUsage } from '../agent/usage';
+import { compactAfterTurn, loadTurnHistory } from '../agent/compactor';
+import type { CompactionBasis } from '../agent/compaction-plan';
 import { dispatchTurnSpecialists } from '../agent/specialist-batch';
+import { telegramCompactionReporter } from './compaction-notice';
 import { escapeHtml } from './format';
 import { replyChunked } from './send';
 import { isTelegramConnectionError, logTelegramDeliveryFailure } from './errors';
@@ -240,7 +243,13 @@ export async function executeTurn(ctx: Context, params: TurnParams): Promise<voi
       })
     : undefined;
 
-  await enqueueForTurn(key, () => runTurn(ctx, params, { turnId, userContent, ack, recorded }), 'user');
+  await enqueueForTurn(key, async () => {
+    const basis = await runTurn(ctx, params, { turnId, userContent, ack, recorded });
+    // Still in the queue: a message sent before this ends starts on the compacted
+    // history (#110). After runTurn, so the turn's recovery record is gone and a
+    // restart from here on can't answer the same message twice.
+    await compactAfterTurn({ ...key, agentId: params.agentId, basis, reporter: telegramCompactionReporter(params.chatId) });
+  }, 'user');
 }
 
 /** What executeTurn settles when a message arrives, before its turn can start. */
@@ -254,7 +263,8 @@ interface QueuedTurn {
   recorded: Promise<void> | undefined;
 }
 
-async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Promise<void> {
+/** Resolves, when the turn was answered, to what a compaction after it needs. */
+async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Promise<CompactionBasis | undefined> {
   const { chatId, messageId, text, scope, agentId: activeAgent, attributionLabel, breadcrumbAgentId } = params;
   const { turnId, userContent, ack, recorded } = queued;
   const threadId = params.threadId ?? chatId;
@@ -271,7 +281,7 @@ async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Pr
   try {
     const [tools, history, skillsSummary] = await Promise.all([
       buildTools(ctx, chatId, scope, turnJobIds, turnId, activeAgent),
-      getConversationHistory(chatId, activeAgent, 20),
+      loadTurnHistory(chatId, activeAgent),
       getSkillsSummary(),
     ]);
 
@@ -352,6 +362,7 @@ async function runTurn(ctx: Context, params: TurnParams, queued: QueuedTurn): Pr
     schedulerService
       .sendHistoryGistJob({ turnId: response.turnId ?? turnId, scope })
       .catch(err => console.error('[History] Failed to enqueue gist job:', err));
+    return response.compaction;
   } catch (error) {
     // Telegram is unreachable, so do not attempt another ctx.reply from this
     // catch block. That was causing a second failed send and then a misleading
