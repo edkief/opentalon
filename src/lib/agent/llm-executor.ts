@@ -12,6 +12,7 @@ import { extractUsage } from './usage';
 import { runStreamedGeneration } from './streamed-step';
 import { raceAbort } from './abort-race';
 import { prependToUserContent, toModelMessages } from './turn-parts';
+import { DEFAULT_KEEP_RECENT_TOKENS, nextPromptTokens, triggerTokensFor, type CompactionBasis } from './compaction-plan';
 import { setRagContext, consumeRagContext } from './rag-store';
 import { retrieveContext } from '../memory';
 import { resolveModelList, parseModelString, resolveAuxModel } from './model-resolver';
@@ -691,7 +692,8 @@ You are running as a background specialist. When you need multiple sub-tasks don
       console.log(`[LLMExecutor] Resuming turn ${turnId} with ${resumeMessages.length} replayed message(s) from prior steps`);
     }
 
-    const wrapModel = (model: LanguageModel): LanguageModel => wrapModelWithToolCompression(model, chatId);
+    const replayedToolMessages = mappedMessages.filter((m) => m.role === 'tool').length;
+    const wrapModel = (model: LanguageModel): LanguageModel => wrapModelWithToolCompression(model, chatId, { replayed: replayedToolMessages });
 
     // A supervisor turn gets the result of each background specialist it spawned
     // as soon as that job finishes, at the next step (#101). Delivered jobs leave
@@ -800,6 +802,28 @@ You are running as a background specialist. When you need multiple sub-tasks don
         console.warn('[LLMExecutor] Context attribution failed (non-fatal):', err);
       }
     }
+
+    // What the channel needs to compact the conversation after this turn (#110).
+    // Only for turns that load the conversation's history: a person's.
+    const compactionBasis = (resolved: ResolvedModel, result: GenerationResult, reply: string): CompactionBasis | undefined => {
+      if (!userInitiated || !chatId || specialistId || orchestrationRunId || cfg.compaction?.enabled === false) return undefined;
+      return {
+        model: resolved,
+        system: fullMessages[0],
+        tools: effectiveTools,
+        ...(deferredActive ? { activeTools: [...deferredActive] } : {}),
+        nextPromptTokens: nextPromptTokens({
+          firstStepTokens: result.steps[0]?.usage?.inputTokens,
+          messages: fullMessages,
+          resumeMessages,
+          reply,
+          responseMessages: result.response?.messages,
+        }),
+        rows: messages.length + 1,
+        triggerTokens: triggerTokensFor(cfg.compaction, models.map((m) => m.modelString)),
+        keepRecentTokens: cfg.compaction?.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS,
+      };
+    };
 
     const tryGenerate = async (resolved: ResolvedModel): Promise<ChatResponse> => {
       let stepIndex = 0;
@@ -1026,7 +1050,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         const finalSummary = cancelledGracefully
           ? summary
           : await this.finalizeResponseWithSpecialists(summary, chatId, showThinking, turnJobIds, !!specialistId);
-        return { type: 'text', text: finalSummary, result, provider: resolved.modelString, hitMaxSteps: !cancelledGracefully, maxStepsUsed: maxSteps, turnId, responseMessages: result.response?.messages, cancelled: cancelledGracefully };
+        return { type: 'text', text: finalSummary, result, provider: resolved.modelString, hitMaxSteps: !cancelledGracefully, maxStepsUsed: maxSteps, turnId, responseMessages: result.response?.messages, compaction: compactionBasis(resolved, result, finalSummary), cancelled: cancelledGracefully };
       }
 
       if (hitTokenLimit) {
@@ -1035,7 +1059,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
         const partialText = result.text || result.steps.map((s) => s.text).filter(Boolean).join('\n\n');
         const notice = `⚠️ Response truncated: the output token limit was reached. Consider increasing llm.maxTokens in config.yaml.\n\n${maybeStrip(partialText)}`;
         const finalNotice = await this.finalizeResponseWithSpecialists(notice, chatId, showThinking, turnJobIds, !!specialistId);
-        return { type: 'text', text: finalNotice, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages };
+        return { type: 'text', text: finalNotice, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages, compaction: compactionBasis(resolved, result, finalNotice) };
       }
 
       // Background specialists await their children before returning; the main agent
@@ -1281,7 +1305,7 @@ You are running as a background specialist. When you need multiple sub-tasks don
       }
 
       const finalText = await this.finalizeResponseWithSpecialists(cleanText, chatId, showThinking, turnJobIds, !!specialistId);
-      return { type: 'text', text: finalText, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages };
+      return { type: 'text', text: finalText, result, provider: resolved.modelString, turnId, responseMessages: result.response?.messages, compaction: compactionBasis(resolved, result, finalText) };
     };
 
     const errors: string[] = [];

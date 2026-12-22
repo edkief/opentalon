@@ -5,7 +5,8 @@ import {
   clearConversationForAgent,
 } from '../../db';
 import { todoManager } from '../../agent';
-import { compactConversation } from '../../agent/compactor';
+import { claimCompaction, compactConversation, stopCompaction } from '../../agent/compactor';
+import { enqueueForTurn, hasQueuedTurn } from '../../concurrency/turn-queue';
 import { getSkillsSummary, invalidateSkillsCache } from '../../tools';
 import { resolveModelList } from '../../agent/model-resolver';
 import { configManager } from '../../config';
@@ -28,7 +29,7 @@ export async function handleHelpCommand(ctx: Context): Promise<void> {
 /status — show current session status (agent, model, scope)
 /new — start a fresh conversation for the active agent (preserves model pin, scope, todos) (owner only)
 /reset — clear conversation history, todos, model pin, and scope override (start fresh) (owner only)
-/compact [focus] — summarise the active agent's conversation history and replace it with the summary (owner only)
+/compact [focus] — summarise the active agent's conversation history and replace it with the summary; long conversations are compacted automatically (owner only)
 /cancel — stop the turn that's running: finishes the current step, then summarises what got done; messages waiting behind it (👌) run next (owner only)
 /cancel now — stop immediately and drop the in-flight step (also: send /cancel twice, or tap the button)
 /listagents — list available agents and show the active one
@@ -111,6 +112,7 @@ export async function handleResetCommand(ctx: Context): Promise<void> {
   const chatId = String(ctx.chat?.id);
   if (!chatId) return;
   if (!isOwner(ctx.message?.from?.id)) return;
+  stopCompaction(chatId);
   await clearConversation(chatId);
   todoManager.clear(chatId);
   chatModelPins.delete(chatId);
@@ -132,6 +134,7 @@ export async function handleNewCommand(ctx: Context): Promise<void> {
   if (!chatId) return;
   if (!isOwner(ctx.message?.from?.id)) return;
   const activeAgentId = await getActiveAgent(chatId);
+  stopCompaction(chatId);
   await clearConversationForAgent(chatId, activeAgentId);
   await ctx.reply(`🆕 New conversation started for agent <code>${escapeHtml(activeAgentId)}</code>.`, {
     parse_mode: 'HTML',
@@ -152,37 +155,49 @@ export async function handleCompactCommand(ctx: Context): Promise<void> {
   const focus = (ctx.match as string | undefined)?.trim() || undefined;
   const activeAgentId = await getActiveAgent(chatId);
 
+  // Claimed before it waits for its turn, so a second /compact is turned down at
+  // once (#62) and the turn in progress doesn't compact as well.
+  const release = claimCompaction(chatId, activeAgentId);
+  if (!release) {
+    await ctx.reply('🗜️ Already compacting this conversation.');
+    return;
+  }
+  try {
+    const waiting = hasQueuedTurn(chatId, 'user');
+    const statusMsg = await ctx.reply(waiting ? '🗜️ Compacting once the current reply is done…' : '🗜️ Compacting…');
+    // On the user lane: it neither cuts into a running turn nor lets a message
+    // sent meanwhile start on the old history (#110).
+    await enqueueForTurn(chatId, async () => {
+      const text = await compactNow(chatId, activeAgentId, focus).catch(
+        (err) => `❌ Compact failed: ${escapeHtml(err instanceof Error ? err.message : String(err))}`,
+      );
+      await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, { parse_mode: 'HTML' });
+    }, 'user');
+  } finally {
+    release();
+  }
+}
+
+async function compactNow(chatId: string, agentId: string, focus: string | undefined): Promise<string> {
   const pin = chatModelPins.get(chatId);
-  const agentModel = agentRegistry.getSoulManager(activeAgentId).getConfig().model;
+  const agentModel = agentRegistry.getSoulManager(agentId).getConfig().model;
   const [primary] = resolveModelList(pin ?? agentModel, pin ? [] : undefined);
-
-  const statusMsg = await ctx.reply('🗜️ Compacting…');
-
-  const outcome = await compactConversation({
-    chatId,
-    agentId: activeAgentId,
-    primary,
-    focus,
-  });
+  const outcome = await compactConversation({ chatId, agentId, primary, focus, claimed: true });
 
   if (!outcome.ok) {
-    const text =
-      outcome.reason === 'nothing to compact'
-        ? `🗜️ Nothing to compact — no active history for agent <code>${escapeHtml(activeAgentId)}</code>.`
-        : `❌ Compact failed: ${escapeHtml(outcome.reason)}`;
-    await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, { parse_mode: 'HTML' });
-    return;
+    if (outcome.code === 'nothing') return `🗜️ Nothing to compact for agent <code>${escapeHtml(agentId)}</code>.`;
+    if (outcome.code === 'stopped') return '🗜️ Compaction stopped.';
+    return `❌ Compact failed: ${escapeHtml(outcome.reason)}`;
   }
 
   const reduction = outcome.beforeTokens - outcome.afterTokens;
   const pct = outcome.beforeTokens > 0 ? Math.round((reduction / outcome.beforeTokens) * 100) : 0;
-  const lines = [
+  return [
     '🗜️ Compacted.',
     `Before: ${outcome.beforeTokens} tokens (${outcome.messagesBefore} messages)`,
     `After:  ${outcome.afterTokens} tokens`,
     `Reduction: ${reduction} tokens (${pct}%)`,
-  ];
-  await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, lines.join('\n'));
+  ].join('\n');
 }
 
 export async function handleRefreshSkillsCommand(ctx: Context): Promise<void> {

@@ -7,6 +7,7 @@ import { estimateTokens } from '../agent/context-attribution';
 import { resolveModelList } from '../agent/model-resolver';
 import { configManager } from '../config';
 import { schedulerService } from '../scheduler';
+import { HISTORY_ROW_CAP } from '../agent/compaction-plan';
 import { agentRegistry } from '../soul';
 import { chatModelPins, chatScopeOverrides, getScope, getToolAllowlist } from '../telegram/state';
 
@@ -108,7 +109,7 @@ export async function collectStatus(chatId: string, chatType: string): Promise<S
     if (tokens !== null) {
       contextLine = `${tokens} tokens (${messageCount} messages)`;
     } else {
-      const history = await getConversationHistory(chatId, activeAgentId, 20);
+      const history = await getConversationHistory(chatId, activeAgentId, HISTORY_ROW_CAP);
       const estimated = history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
       contextLine = `~${estimated} tokens (${history.length} messages, est.)`;
     }

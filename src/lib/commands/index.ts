@@ -22,7 +22,7 @@ import {
   setActiveAgent,
 } from '../db';
 import { todoManager } from '../agent';
-import { compactConversation } from '../agent/compactor';
+import { compactConversation, stopCompaction } from '../agent/compactor';
 import { turnCancellation, type TurnCancelMode } from '../agent/cancellation';
 import { parseModelString, getApiKeyForProvider, resolveModelList } from '../agent/model-resolver';
 import { configManager } from '../config';
@@ -144,6 +144,7 @@ const handleStatus: Handler = async (_args, ctx) => ({
 });
 
 const handleReset: Handler = async (_args, ctx) => {
+  stopCompaction(ctx.chatId);
   await clearConversation(ctx.chatId);
   todoManager.clear(ctx.chatId);
   chatModelPins.delete(ctx.chatId);
@@ -156,6 +157,7 @@ const handleReset: Handler = async (_args, ctx) => {
 
 const handleNew: Handler = async (_args, ctx) => {
   const activeAgentId = await getActiveAgent(ctx.chatId);
+  stopCompaction(ctx.chatId);
   await clearConversationForAgent(ctx.chatId, activeAgentId);
   return { text: `🆕 New conversation started for agent ${activeAgentId}.` };
 };
@@ -172,8 +174,8 @@ const handleCompact: Handler = async (args, ctx) => {
   if (!outcome.ok) {
     return {
       text:
-        outcome.reason === 'nothing to compact'
-          ? `🗜️ Nothing to compact — no active history for agent ${activeAgentId}.`
+        outcome.code === 'nothing'
+          ? `🗜️ Nothing to compact for agent ${activeAgentId}.`
           : `❌ Compact failed: ${outcome.reason}`,
     };
   }
@@ -194,7 +196,9 @@ const handleCancel: Handler = async (args, ctx) => {
   const mode: TurnCancelMode = FORCE_WORDS.has(args.toLowerCase()) ? 'force' : 'graceful';
   const outcome = turnCancellation.request(ctx.chatId, mode);
 
-  if (outcome.status === 'none') return { text: '💤 Nothing running to cancel.' };
+  if (outcome.status === 'none') {
+    return { text: stopCompaction(ctx.chatId) ? '⏹ Compaction stopped. Your history is unchanged.' : '💤 Nothing running to cancel.' };
+  }
   if (outcome.status === 'force') {
     return { text: outcome.escalated ? '⏹ Escalating — stopping immediately.' : '⏹ Stopping immediately.' };
   }
