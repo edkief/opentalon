@@ -233,6 +233,9 @@ export const jobs = pgTable(
     userGuidance: text('user_guidance'),
     resumeCount: integer('resume_count').notNull().default(0),
     batchId: text('batch_id'),
+    // The scheduled or heartbeat run this job works for (#105); null when it
+    // belongs to the conversation itself.
+    runScopeId: text('run_scope_id'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
