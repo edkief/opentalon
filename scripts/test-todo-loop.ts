@@ -3,7 +3,7 @@
  *
  * Two independent conditions let a weaker model loop forever on the same
  * `todo_update` call, and this covers both:
- *   1. the volatile system block (Active Todos) was a turn-start snapshot that
+ *   1. the state shown to the model (Active Todos) was a turn-start snapshot that
  *      never refreshed during the multi-step loop, so it contradicted the tool
  *      history it was sitting next to;
  *   2. `todo_update` was a silent idempotent no-op — same input, byte-identical
@@ -16,7 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ModelMessage } from 'ai';
-import { buildVolatileSystem, makeVolatileRefresh } from '../src/lib/agent/volatile-system';
+import { buildVolatileSystem, openTurnState, withTurnState } from '../src/lib/agent/volatile-system';
+import { createTurnNotes } from '../src/lib/agent/turn-notes';
 import { todoManager } from '../src/lib/agent/todo-manager';
 import { getTodoTools } from '../src/lib/tools/todos';
 import { configManager } from '../src/lib/config/config-manager';
@@ -88,74 +89,55 @@ async function main(): Promise<void> {
   const relink = await call('todo_update', { id: secondId, done: false, waiting_on_job_id: 'job-1234abcd' });
   ok('re-linking the same job is a no-op', relink.includes('No change:'));
 
-  console.log('\n[4] The volatile system block re-renders per step');
+  console.log('\n[4] The model is shown every change, in a note at the end');
 
   todoManager.save(SCOPE, {
     goal: 'Ship the fix',
-    todos: [
-      { id: 'aaaaaaaa-0000-0000-0000-000000000000', text: 'pending item', done: false },
-    ],
+    todos: [{ id: 'aaaaaaaa-0000-0000-0000-000000000000', text: 'pending item', done: false }],
   });
 
-  const initialVolatile = await buildVolatileSystem(SCOPE);
-  ok('the initial block shows the item as pending', initialVolatile.includes('- [ ] pending item'));
-
   const stable: ModelMessage = { role: 'system', content: 'STABLE BLOCK' };
-  const messages: ModelMessage[] = [
-    stable,
-    { role: 'system', content: initialVolatile },
-    { role: 'user', content: 'do the thing' },
-  ];
+  const state = await openTurnState(SCOPE);
+  const messages = [stable, ...withTurnState([{ role: 'user', content: 'do the thing' }], state.block)];
+  ok('the turn starts with the item pending', String(messages[1].content).includes('- [ ] pending item'));
+  ok('the user\'s text comes last, after the state', String(messages[1].content).endsWith('[End of current state]\n\ndo the thing'));
 
-  const refresh = makeVolatileRefresh(initialVolatile, SCOPE);
-  ok('no rewrite while nothing has changed', (await refresh(messages)) === undefined);
+  const notes = createTurnNotes([state.notes()]);
+  ok('no note while nothing has changed', (await notes.apply(messages)) === undefined);
 
-  // Simulate the model marking the item done mid-turn.
+  // The model marks the item done mid-turn.
   const list = todoManager.load(SCOPE)!;
   list.todos[0].done = true;
   todoManager.save(SCOPE, list);
 
-  const rewritten = await refresh(messages);
-  ok('the message list is rewritten once state changes', rewritten !== undefined);
-  ok('the refreshed block shows the item as done', String(rewritten![1].content).includes('- [x] pending item'));
-  ok('it no longer shows the stale unchecked line', !String(rewritten![1].content).includes('- [ ] pending item'));
-  ok('the stable system message is untouched (prompt cache intact)', rewritten![0] === stable);
-  ok('non-system messages are preserved', rewritten![2] === messages[2]);
-  ok('the original array is not mutated', messages[1].content === initialVolatile);
+  const step1: ModelMessage[] = [...messages, { role: 'assistant', content: 'done with it' }];
+  const noted = await notes.apply(step1);
+  const lastText = (msgs?: ModelMessage[]) => String(msgs?.at(-1)?.content);
+  ok('a note is added at the end', noted?.length === step1.length + 1 && noted.at(-1)?.role === 'user');
+  ok('it shows the item as done', lastText(noted).includes('- [x] pending item') && !lastText(noted).includes('- [ ] pending item'));
+  ok('it says it replaces the earlier lists', lastText(noted).includes('replaces every earlier state note and todo list'));
+  ok('it says it is not from the user', lastText(noted).includes('not written by the user'));
 
-  // A prepareStep override lasts one step: the AI SDK builds every step's list
-  // from the initial messages plus the responses so far, never from the last
-  // override (#101). So a later step hands the refresher the *initial* block
-  // again, with the step's responses appended, and the refreshed block must be
-  // put back even when nothing changed since the previous step.
-  const laterStep: ModelMessage[] = [...messages, { role: 'assistant', content: 'working on it' }];
-  const unchangedSinceLastStep = await refresh(laterStep);
-  ok('a later step with no new change still gets the refreshed block', unchangedSinceLastStep !== undefined
-    && String(unchangedSinceLastStep[1].content).includes('- [x] pending item'));
-  ok('the later step keeps its own responses', unchangedSinceLastStep?.[3] === laterStep[3]);
-
+  // Several changes later the newest note must still be the last thing read.
   const list2 = todoManager.load(SCOPE)!;
   list2.todos.push({ id: 'bbbbbbbb-0000-0000-0000-000000000000', text: 'added mid-turn', done: false });
   todoManager.save(SCOPE, list2);
-  const rewrittenAgain = await refresh(laterStep);
-  ok('a later step refreshes again', rewrittenAgain !== undefined);
-  ok('the second refresh picks up the newly added item', String(rewrittenAgain![1].content).includes('added mid-turn'));
+  const step2: ModelMessage[] = [...step1, { role: 'assistant', content: 'adding one' }];
+  const noted2 = await notes.apply(step2);
+  ok('a later change adds a second note, at the end', lastText(noted2).includes('added mid-turn'));
 
-  // Back to the state first sent: nothing to rewrite.
-  const list3 = todoManager.load(SCOPE)!;
-  list3.todos = [{ ...list3.todos[0], done: false }];
-  todoManager.save(SCOPE, list3);
-  ok('a block back at its initial state leaves the list alone', (await refresh(laterStep)) === undefined);
+  todoManager.clear(SCOPE);
+  const noted3 = await notes.apply([...step2, { role: 'assistant', content: 'cleared' }]);
+  ok('a cleared list is said outright, or the old one would stand', lastText(noted3).includes('## Active Todos\n(none)'));
+  ok('every note is kept', noted3?.filter((m) => String(m.content).includes('replaces every earlier')).length === 3);
 
-  ok('an unrecognised message list is left alone', (await refresh([stable, { role: 'user', content: 'x' }])) === undefined);
-
-  console.log('\n[5] The generation call sites wire the refresh in');
+  console.log('\n[5] The generation call sites wire the notes in');
 
   const EXECUTOR_SOURCE = fs.readFileSync(path.join(ROOT, 'src/lib/agent/llm-executor.ts'), 'utf8');
-  ok('main turn prepareStep applies it', /prepareStep: async \(\{ messages \}[\s\S]{0,400}refreshVolatile\(messages\)/.test(EXECUTOR_SOURCE));
-  ok('finalise turn applies it', /finaliseToolOptions = \{[\s\S]{0,400}refreshVolatile\(messages\)/.test(EXECUTOR_SOURCE));
-  ok('todo-check rebuilds its own volatile block', EXECUTOR_SOURCE.includes('const todoCheckVolatile = await buildVolatileSystem(chatId, { runScopeId })'));
-  ok('todo-check no longer forwards the stale fullMessages[1]', !EXECUTOR_SOURCE.includes('fullMessages[1],'));
+  ok('main turn prepareStep applies them', /prepareStep: async \(\{ messages \}[\s\S]{0,400}turnNotes\.apply\(messages\)/.test(EXECUTOR_SOURCE));
+  ok('finalise turn applies its own', /finaliseNotes = createTurnNotes\(\[turnState\.notes\(\)\]\)[\s\S]{0,500}finaliseNotes\.apply\(messages\)/.test(EXECUTOR_SOURCE));
+  ok('todo-check renders the state anew', EXECUTOR_SOURCE.includes('const todoCheckVolatile = await buildVolatileSystem(chatId, { runScopeId })'));
+  ok('todo-check takes the user message without the turn-start state', EXECUTOR_SOURCE.includes("const lastUserMessage = mappedMessages.findLast((m) => m.role === 'user')"));
 
   console.log('\n[6] A specialist sees its own todos, never its supervisor\'s');
 
@@ -179,7 +161,8 @@ async function main(): Promise<void> {
   ok('the supervisor block is unchanged', supervisorBlock.includes('supervisor item') && !supervisorBlock.includes('specialist item'));
   const VOLATILE_SOURCE = fs.readFileSync(path.join(ROOT, 'src/lib/agent/volatile-system.ts'), 'utf8');
   ok('the running-jobs list is skipped for a specialist', VOLATILE_SOURCE.includes('if (chatId && !scope.specialistId)'));
-  ok('the executor scopes the per-step refresh too', /makeVolatileRefresh\(volatileSystem, chatId, deferredFamilyDirectory, \{\s*specialistId/.test(EXECUTOR_SOURCE));
+  ok('the executor scopes the turn state to the specialist and the run',
+    /openTurnState\(chatId, \{\s*specialistId: statelessSpecialist \? specialistId : undefined,\s*runScopeId,/.test(EXECUTOR_SOURCE));
   ok('a specialist run skips the chat-scoped todo-check', EXECUTOR_SOURCE.includes('if (chatId && !specialistId && !effectiveAbortSignal?.aborted'));
 
   console.log('\n[7] A scheduled run and the conversation never share a list (#105)');
@@ -187,22 +170,21 @@ async function main(): Promise<void> {
   const RUN = 'run-5678';
   const runTools = getTodoTools({ chatId: SCOPE, todoScopeId: RUN });
   const callRun = (name: string, input: unknown) => (runTools[name].execute as unknown as Exec)(input, {});
-  const has = (msgs: ModelMessage[] | undefined, text: string) => String(msgs?.[1].content).includes(text);
+  const last = (msgs: ModelMessage[] | undefined) => String(msgs?.at(-1)?.content);
 
   await call('todo_create', { goal: 'User plan', todos: ['user item'] });
-  const userBlock = await buildVolatileSystem(SCOPE);
-  const runBlock = await buildVolatileSystem(SCOPE, { runScopeId: RUN });
-  ok('a run starts without the conversation\'s list', !runBlock.includes('user item'));
+  const userState = await openTurnState(SCOPE);
+  const runState = await openTurnState(SCOPE, { runScopeId: RUN });
+  ok('a run starts without the conversation\'s list', !runState.block.includes('user item'));
 
   // The incident: the scheduled run creates its list while the user turn runs.
   await callRun('todo_create', { goal: 'Scheduled plan', todos: ['scheduled item'] });
   ok('the run\'s todo_create leaves the conversation\'s list alone', todoManager.load(SCOPE)?.goal === 'User plan');
   await call('todo_add', { todos: ['second user item'] });
-  const withBlock = (block: string): ModelMessage[] => [stable, { role: 'system', content: block }];
-  const userStep = await makeVolatileRefresh(userBlock, SCOPE)(withBlock(userBlock));
-  ok('the user turn\'s next step shows its own list only', has(userStep, 'second user item') && !has(userStep, 'scheduled item'));
-  const runStep = await makeVolatileRefresh(runBlock, SCOPE, '', { runScopeId: RUN })(withBlock(runBlock));
-  ok('the run\'s next step shows its own list only', has(runStep, 'scheduled item') && !has(runStep, 'user item'));
+  const userStep = last(await createTurnNotes([userState.notes()]).apply([stable]));
+  ok('the user turn\'s next step shows its own list only', userStep.includes('second user item') && !userStep.includes('scheduled item'));
+  const runStep = last(await createTurnNotes([runState.notes()]).apply([stable]));
+  ok('the run\'s next step shows its own list only', runStep.includes('scheduled item') && !runStep.includes('user item'));
 
   todoManager.move(RUN, 'run-resumed');
   ok('a resumed run takes the stopped run\'s list over', todoManager.load('run-resumed')?.goal === 'Scheduled plan' && todoManager.load(RUN) === null);
@@ -212,8 +194,6 @@ async function main(): Promise<void> {
   ok('the run\'s todo_clear leaves the conversation\'s list alone', todoManager.load(SCOPE)?.goal === 'User plan');
 
   ok('the job list is scoped to the run', VOLATILE_SOURCE.includes('getRunningJobsForChat(chatId, scope.runScopeId)'));
-  ok('the executor builds the prompt for the run', EXECUTOR_SOURCE.includes('statelessSpecialist, specialistId, runScopeId);'));
-  ok('…and refreshes it for the run', /makeVolatileRefresh\([^{]*\{[^}]*runScopeId/.test(EXECUTOR_SOURCE));
   ok('the todo-check reads the run\'s list and jobs', EXECUTOR_SOURCE.includes('todoManager.load(runScopeId ?? chatId)')
     && EXECUTOR_SOURCE.includes('getRunningJobsForChat(chatId, runScopeId)'));
   const SCHEDULED_SOURCE = fs.readFileSync(path.join(ROOT, 'src/lib/telegram/scheduled-task.ts'), 'utf8');

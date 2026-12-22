@@ -15,7 +15,7 @@
  * Kept free of executor imports so tsx tests can load it; the executor itself
  * can't be loaded under tsx.
  */
-import type { ModelMessage } from 'ai';
+import type { NoteSource } from './turn-notes';
 
 /** The fields of a job row a notice needs. */
 export interface DeliverableJob {
@@ -39,12 +39,7 @@ export interface TurnDeliveryOptions {
   logLabel?: string;
 }
 
-export interface TurnDeliveries {
-  /**
-   * The `prepareStep` message rewriter. Returns the list with every notice
-   * delivered so far spliced in, or `undefined` when there is none yet.
-   */
-  apply(messages: ModelMessage[]): Promise<ModelMessage[] | undefined>;
+export interface TurnDeliveries extends NoteSource {
   /** Ids delivered into this turn. */
   readonly delivered: ReadonlySet<string>;
 }
@@ -104,56 +99,40 @@ async function defaultFetchJobs(ids: readonly string[]): Promise<DeliverableJob[
  * gets delivered is removed from it, so once the turn is over the set holds
  * only the jobs that still need a synthesis turn.
  *
- * An override from `prepareStep` lasts one step: the AI SDK builds every step's
- * list from the initial messages plus the responses so far. So each notice
- * remembers where it went, as an index into that SDK list (the list length when
- * it arrived, which is always just after the previous step's tool results), and
- * every call splices all of them back in at their places.
+ * A note source for createTurnNotes, which keeps each notice where it was first
+ * added. It has no `restart`: a result is handed out once, so its notice must
+ * survive a restart of the turn on a fallback model.
  */
 export function createTurnDeliveries(turnJobIds: Set<string>, options: TurnDeliveryOptions = {}): TurnDeliveries {
   const fetchJobs = options.fetchJobs ?? defaultFetchJobs;
   const resultCap = options.resultCap ?? 3000;
   const delivered = new Set<string>();
-  const notices: Array<{ at: number; message: ModelMessage }> = [];
-
-  async function collect(at: number): Promise<void> {
-    const waiting = [...turnJobIds].filter((id) => !delivered.has(id));
-    if (waiting.length === 0) return;
-    let rows: DeliverableJob[];
-    try {
-      rows = await fetchJobs(waiting);
-    } catch (err) {
-      // A failed lookup only delays delivery to the next step, or to synthesis.
-      console.error('[TurnDeliveries] Could not read background jobs:', err);
-      return;
-    }
-    const finished = rows
-      .filter((job) => waiting.includes(job.id) && TERMINAL.has(job.status))
-      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0));
-    if (finished.length === 0) return;
-    for (const job of finished) {
-      delivered.add(job.id);
-      turnJobIds.delete(job.id);
-    }
-    notices.push({ at, message: { role: 'user', content: renderDeliveryNotice(finished, resultCap) } });
-    console.log(
-      `[TurnDeliveries] ${options.logLabel ? `${options.logLabel}: ` : ''}delivered ${finished.length} background result(s) into the turn (${finished.map((j) => j.id).join(', ')})`,
-    );
-  }
 
   return {
     delivered,
-    async apply(messages) {
-      await collect(messages.length);
-      if (notices.length === 0) return undefined;
-      const out = [...messages];
-      // Splice from the last place backwards so earlier indexes stay valid;
-      // notices sharing a place keep their order.
-      for (let i = notices.length - 1; i >= 0; i--) {
-        const { at, message } = notices[i];
-        out.splice(Math.min(at, out.length), 0, message);
+    async next() {
+      const waiting = [...turnJobIds].filter((id) => !delivered.has(id));
+      if (waiting.length === 0) return undefined;
+      let rows: DeliverableJob[];
+      try {
+        rows = await fetchJobs(waiting);
+      } catch (err) {
+        // A failed lookup only delays delivery to the next step, or to synthesis.
+        console.error('[TurnDeliveries] Could not read background jobs:', err);
+        return undefined;
       }
-      return out;
+      const finished = rows
+        .filter((job) => waiting.includes(job.id) && TERMINAL.has(job.status))
+        .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0));
+      if (finished.length === 0) return undefined;
+      for (const job of finished) {
+        delivered.add(job.id);
+        turnJobIds.delete(job.id);
+      }
+      console.log(
+        `[TurnDeliveries] ${options.logLabel ? `${options.logLabel}: ` : ''}delivered ${finished.length} background result(s) into the turn (${finished.map((j) => j.id).join(', ')})`,
+      );
+      return renderDeliveryNotice(finished, resultCap);
     },
   };
 }

@@ -1,24 +1,26 @@
 /**
- * The volatile system block: current time, active todos, and running background
- * specialists — the part of the system prompt that legitimately changes from
- * one step to the next within a single turn.
+ * The state a turn has to keep in view: current time, active todos, and running
+ * background specialists. It changes from one step to the next, so it must never
+ * sit ahead of the conversation: any change there makes the model server
+ * reprocess everything after it (#107).
  *
- * Lives outside llm-executor.ts because it has to be re-rendered *per step*
- * (#55) rather than once per turn, which makes it a unit worth testing on its
- * own. Its counterpart, the stable block, is built in llm-executor and is
- * byte-identical for the whole turn so the provider prompt cache can key on it.
+ * It is sent once at the start of the turn, ahead of the user's message, and
+ * again as a note at the end whenever it changes. Nothing already sent is
+ * rewritten. The model must still see every change: when it kept reading
+ * `- [ ] task` while its own tool history said the task was done, a smaller model
+ * re-issued the same `todo_update` forever (#55).
+ *
+ * Lives outside llm-executor.ts because tsx tests can't load the executor.
  */
 import type { ModelMessage } from 'ai';
 import { configManager } from '../config';
 import { todoManager } from './todo-manager';
+import { prependToUserContent } from './turn-parts';
 import { getRunningJobsForChat } from '../db/jobs';
+import type { NoteSource } from './turn-notes';
 
 /**
- * Renders the volatile block. Timestamp is minute-granularity — second
- * precision bought nothing and busted the prompt cache on every request.
- */
-/**
- * Who the block is rendered for. A supervisor (the default) sees the chat's
+ * Who the state is rendered for. A supervisor (the default) sees the chat's
  * todo list and the background jobs running for that chat. A specialist sees
  * only its own todo list (scoped by its id) and no job list: the chat's todos
  * and running jobs belong to the supervisor that spawned it, and showing them
@@ -35,85 +37,131 @@ export interface VolatileScope {
   runScopeId?: string;
 }
 
-export async function buildVolatileSystem(chatId?: string, scope: VolatileScope = {}): Promise<string> {
-  const parts: string[] = [];
+/** With the clock unchanged otherwise, a running turn is told the time this often. */
+export const CLOCK_NOTE_MS = 10 * 60_000;
+
+function localTime(at: Date): string {
   const timezone = configManager.get().timezone ?? 'UTC';
-  const localDatetime = new Date().toLocaleString('en-AU', {
+  const local = at.toLocaleString('en-AU', {
     timeZone: timezone,
     weekday: 'long',
     year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit',
     hour12: false,
   });
-  parts.push(`## Current date & time\n${localDatetime} (${timezone})`);
+  return `${local} (${timezone})`;
+}
 
+interface StateParts {
+  todos: string;
+  /** `undefined` when the lookup failed, which must not read as "none running". */
+  jobs: string | undefined;
+}
+
+async function readState(chatId: string | undefined, scope: VolatileScope): Promise<StateParts> {
   const todoScope = scope.specialistId ?? scope.runScopeId ?? chatId;
-  const todoSummary = todoScope ? todoManager.getSummary(todoScope) : '';
-  if (todoSummary) parts.push(`\n\n## Active Todos\n${todoSummary}`);
-
-  if (chatId && !scope.specialistId) {
-    try {
-      const runningJobs = await getRunningJobsForChat(chatId, scope.runScopeId);
-      if (runningJobs.length > 0) {
-        const jobLines = runningJobs
-          .map((j) => `- \`${j.id}\` (${j.status}): ${j.taskDescription?.split('\n')[0]?.slice(0, 80) ?? 'task'}`)
-          .join('\n');
-        parts.push(`\n\n## Background Specialists In Progress\nThese specialists are currently running for this conversation — do NOT re-spawn or duplicate their work:\n${jobLines}`);
-      }
-    } catch {
-      // Non-fatal: job lookup failure must not break system prompt generation.
-    }
+  const list = todoScope ? todoManager.load(todoScope) : null;
+  let todos = '';
+  if (list && list.todos.length > 0) {
+    // A fixed time, not an age: "1m ago" would change without the list changing.
+    // It lets the model judge whether the list is still the current task.
+    const updated = list.updatedAt ? `(last updated ${localTime(new Date(list.updatedAt))})\n` : '';
+    todos = updated + todoManager.format(list);
   }
 
-  return parts.join('');
+  let jobs: string | undefined = '';
+  if (chatId && !scope.specialistId) {
+    try {
+      jobs = (await getRunningJobsForChat(chatId, scope.runScopeId))
+        .map((j) => `- \`${j.id}\` (${j.status}): ${j.taskDescription?.split('\n')[0]?.slice(0, 80) ?? 'task'}`)
+        .join('\n');
+    } catch {
+      // Non-fatal: job lookup failure must not break prompt generation.
+      jobs = undefined;
+    }
+  }
+  return { todos, jobs };
+}
+
+const JOBS_INTRO = 'These specialists are currently running for this conversation — do NOT re-spawn or duplicate their work:';
+
+function renderState(state: StateParts, now: number): string {
+  return [
+    `## Current date & time\n${localTime(new Date(now))}`,
+    ...(state.todos ? [`## Active Todos\n${state.todos}`] : []),
+    ...(state.jobs ? [`## Background Specialists In Progress\n${JOBS_INTRO}\n${state.jobs}`] : []),
+  ].join('\n\n');
+}
+
+/** The state as one block: time, todos, running specialists. Empty parts are left out. */
+export async function buildVolatileSystem(chatId?: string, scope: VolatileScope = {}): Promise<string> {
+  return renderState(await readState(chatId, scope), Date.now());
 }
 
 /**
- * Builds a per-step message rewriter that swaps the volatile system message for
- * a freshly rendered one.
- *
- * The AI SDK builds the outgoing message list once per generation and only
- * appends assistant/tool messages as steps run, so anything baked into the
- * system messages up front is frozen for the whole turn. That left the model
- * reading `- [ ] task` in the system prompt while its own tool history said the
- * task was done — a contradiction a smaller model resolves by re-issuing the
- * same `todo_update` forever (#55). `prepareStep` is the supported escape
- * hatch: returning `messages` overrides the list for that step.
- *
- * Three details worth keeping:
- *  - We rewrite the message in place rather than returning `prepareStep`'s
- *    `system` field. That field defaults to the top-level `system` *option*,
- *    which the executor never passes (both system blocks live in `messages` so
- *    the cache breakpoint can sit on exactly the stable one) — returning it
- *    would append a third system block rather than replace ours.
- *  - An override lasts one step. The SDK builds every step's list from the
- *    initial messages plus the responses so far, never from the previous
- *    override (#101). So the target is always the *initial* block, and once the
- *    block has changed the rewrite is returned on every later step, not only on
- *    the step where the change happened.
- *  - The target is found by content match, not by index, so it survives any
- *    future reordering of the message list.
- *
- * The stable system message is untouched, so the prompt-cache prefix stays
- * byte-identical across steps.
- *
- * @param initial  the volatile block as first sent, used to locate it
- * @param chatId   todo/job scope
- * @param suffix   appended verbatim after the rebuilt block (the deferred-tool
- *                 family directory, which is computed once per turn)
- * @param scope    who the block is for — see {@link VolatileScope}
- * @returns a function returning the rewritten list, or `undefined` when there
- *          is nothing to change — letting the caller leave `messages` alone.
+ * A mid-turn note. Earlier notes stay in the prompt, with items this one shows as
+ * done still unchecked, so it says it replaces them, and says "none" outright:
+ * leaving a section out would let the previous one stand.
  */
-export function makeVolatileRefresh(initial: string, chatId?: string, suffix = '', scope: VolatileScope = {}) {
-  return async (messages: ModelMessage[]): Promise<ModelMessage[] | undefined> => {
-    const index = messages.findIndex((m) => m.role === 'system' && m.content === initial);
-    if (index === -1) return undefined; // not found — leave the list alone
-    const rebuilt = await buildVolatileSystem(chatId, scope);
-    const next = suffix ? `${rebuilt}\n\n${suffix}` : rebuilt;
-    if (next === initial) return undefined; // as first sent; keep the array identity
-    const updated = [...messages];
-    updated[index] = { role: 'system', content: next };
-    return updated;
+function renderStateNote(state: StateParts, now: number, scope: VolatileScope): string {
+  return [
+    '[Current state: added automatically by the system, not written by the user]',
+    'This replaces every earlier state note and todo list above. Carry on with the task; do not reply to this note.',
+    `## Current date & time\n${localTime(new Date(now))}`,
+    `## Active Todos\n${state.todos || '(none)'}`,
+    ...(scope.specialistId
+      ? []
+      : [`## Background Specialists In Progress\n${state.jobs ? `${JOBS_INTRO}\n${state.jobs}` : '(none)'}`]),
+  ].join('\n\n');
+}
+
+export interface TurnState {
+  /** The state at the start of the turn. */
+  block: string;
+  /** Reports what has changed since `block`. One per generation, for {@link createTurnNotes}. */
+  notes(): NoteSource;
+}
+
+/** Reads the state at the start of a turn, and tracks its changes from there. */
+export async function openTurnState(
+  chatId?: string,
+  scope: VolatileScope = {},
+  now: () => number = Date.now,
+): Promise<TurnState> {
+  const start = await readState(chatId, scope);
+  const startedAt = now();
+
+  return {
+    block: renderState(start, startedAt),
+    notes() {
+      let shown = start;
+      let shownAt = startedAt;
+      return {
+        async next() {
+          const read = await readState(chatId, scope);
+          // A failed job lookup is not a change: keep what was last shown.
+          const state = { ...read, jobs: read.jobs ?? shown.jobs };
+          const at = now();
+          if (state.todos === shown.todos && state.jobs === shown.jobs && at - shownAt < CLOCK_NOTE_MS) return undefined;
+          shown = state;
+          shownAt = at;
+          return renderStateNote(state, at, scope);
+        },
+        restart() {
+          shown = start;
+          shownAt = startedAt;
+        },
+      };
+    },
   };
+}
+
+/** Puts the turn's starting state ahead of the last user message, as recalled notes are. */
+export function withTurnState(messages: readonly ModelMessage[], block: string): ModelMessage[] {
+  const text = `[Current state: added automatically by the system, not written by the user]\n\n${block}\n\n[End of current state]\n\n`;
+  const out = [...messages];
+  const i = out.findLastIndex((m) => m.role === 'user');
+  if (i === -1) return [...out, { role: 'user', content: text.trimEnd() }];
+  out[i] = prependToUserContent(out[i], text);
+  return out;
 }

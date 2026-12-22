@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ModelMessage } from 'ai';
+import { createTurnNotes } from '../src/lib/agent/turn-notes';
 import {
   createTurnDeliveries,
   renderDeliveryNotice,
@@ -59,6 +60,12 @@ function fakeJobs() {
   };
 }
 
+/** Deliveries as the executor uses them: a source of the turn's notes. */
+function turnWith(...args: Parameters<typeof createTurnDeliveries>) {
+  const deliveries = createTurnDeliveries(...args);
+  return { delivered: deliveries.delivered, apply: createTurnNotes([deliveries]).apply };
+}
+
 const SYSTEM: ModelMessage = { role: 'system', content: 'STABLE' };
 const USER: ModelMessage = { role: 'user', content: 'investigate this' };
 const step = (n: number): ModelMessage[] => [
@@ -71,7 +78,7 @@ async function main(): Promise<void> {
   {
     const jobs = fakeJobs();
     const turnJobIds = new Set(['job1']);
-    const deliveries = createTurnDeliveries(turnJobIds, { fetchJobs: jobs.fetchJobs });
+    const deliveries = turnWith(turnJobIds, { fetchJobs: jobs.fetchJobs });
 
     jobs.set('job1', 'running');
     const first = [SYSTEM, USER];
@@ -105,7 +112,7 @@ async function main(): Promise<void> {
   {
     const jobs = fakeJobs();
     const turnJobIds = new Set(['job1', 'job2', 'job3']);
-    const deliveries = createTurnDeliveries(turnJobIds, { fetchJobs: jobs.fetchJobs });
+    const deliveries = turnWith(turnJobIds, { fetchJobs: jobs.fetchJobs });
     jobs.set('job1', 'running');
     jobs.set('job2', 'completed', { result: 'second result' });
     jobs.set('job3', 'running');
@@ -131,7 +138,7 @@ async function main(): Promise<void> {
   {
     const jobs = fakeJobs();
     const turnJobIds = new Set(['job2', 'job1']);
-    const deliveries = createTurnDeliveries(turnJobIds, { fetchJobs: jobs.fetchJobs });
+    const deliveries = turnWith(turnJobIds, { fetchJobs: jobs.fetchJobs });
     jobs.set('job1', 'completed', { result: 'one' });
     jobs.set('job2', 'max_steps_reached', { result: 'two (partial)' });
     const out = await deliveries.apply([SYSTEM, USER, ...step(1)]);
@@ -145,12 +152,12 @@ async function main(): Promise<void> {
   console.log('\n[4] Nothing spawned, or the lookup fails');
   {
     const jobs = fakeJobs();
-    const deliveries = createTurnDeliveries(new Set(), { fetchJobs: jobs.fetchJobs });
+    const deliveries = turnWith(new Set(), { fetchJobs: jobs.fetchJobs });
     ok('no jobs: the list is left alone', (await deliveries.apply([SYSTEM, USER])) === undefined);
     ok('no jobs: the table is not read', jobs.reads === 0);
 
     const set = new Set(['job1']);
-    const broken = createTurnDeliveries(set, { fetchJobs: async () => { throw new Error('db down'); } });
+    const broken = turnWith(set, { fetchJobs: async () => { throw new Error('db down'); } });
     const origError = console.error;
     console.error = () => {};
     const out = await broken.apply([SYSTEM, USER]);
@@ -172,8 +179,9 @@ async function main(): Promise<void> {
   console.log('\n[6] The executor wires it in (source)');
   {
     const src = read('src/lib/agent/llm-executor.ts');
-    ok('the main prepareStep applies the deliveries after the volatile refresh',
-      /prepareStep: async \(\{ messages \}[\s\S]{0,300}refreshVolatile\(messages\)[\s\S]{0,200}deliveries\.apply\(refreshed\)/.test(src));
+    ok('deliveries are notes of the turn, ahead of its state',
+      src.includes('createTurnNotes([...(deliveries ? [deliveries] : []), turnState.notes()])'));
+    ok('the main prepareStep applies the notes', /prepareStep: async \(\{ messages \}[\s\S]{0,200}turnNotes\.apply\(messages\)/.test(src));
     ok('only supervisor turns get deliveries', /const deliveries = turnJobIds && !specialistId\s*\? createTurnDeliveries\(turnJobIds/.test(src));
     ok('the supervisor prompt says not to redo delegated work', src.includes('do not also do it yourself'));
   }

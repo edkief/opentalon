@@ -94,7 +94,7 @@ ok('directory does not advertise a filtered-out family', !filteredDirectory.incl
 ok('metadata survives ToolSet filtering by object identity', filteredDirectory.includes('- browser [mcp]'));
 ok('executor injects the directory only through the deferred path',
   /deferredFamilyDirectory[\s\S]*formatDeferredToolFamilyDirectory/.test(EXECUTOR_SOURCE) &&
-  /deferredFamilyDirectory\s*\?[\s\S]*baseVolatileSystem/.test(EXECUTOR_SOURCE));
+  /deferredFamilyDirectory\s*\?[\s\S]*baseSystem/.test(EXECUTOR_SOURCE));
 
 console.log('\n[3] Family-aware search');
 
