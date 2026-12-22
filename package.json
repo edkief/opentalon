@@ -44,6 +44,7 @@
     "test:tool-loop-breaker": "tsx scripts/test-tool-loop-breaker.ts",
     "test:turn-data": "tsx scripts/test-turn-data.ts",
     "test:turn-data-db": "tsx --env-file-if-exists .env scripts/test-turn-data-db.ts",
+    "test:run-scope-db": "tsx --env-file-if-exists .env scripts/test-run-scope-db.ts",
     "test:run-shell": "tsx scripts/test-run-shell.ts",
     "test:dashboard-state": "tsx scripts/test-dashboard-state.ts",
     "test:scheduled-resume": "tsx scripts/test-scheduled-resume.ts",
