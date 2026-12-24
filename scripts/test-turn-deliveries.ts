@@ -246,7 +246,7 @@ async function main(): Promise<void> {
     ok('the config schema has the key', read('src/lib/config/schema.ts').includes('synthesisMaxSteps: z.number().int().min(1).max(200)'));
 
     const task = read('src/lib/telegram/scheduled-task.ts');
-    ok('a silent synthesis turn skips the post', /if \(isSynthesisTurn && isNoReply\(replyText\)\) \{[\s\S]{0,400}\} else \{\n\s*await sendToChat\(chatId, isHeartbeat/.test(task));
+    ok('a silent synthesis turn skips the post', /if \(!isHeartbeat && isNoReply\(replyText\)\) \{[\s\S]{0,600}\} else \{\n\s*await sendToChat\(chatId, isHeartbeat/.test(task));
     ok('the run is still stored in history', /\/\/ Persist result to conversation history\.[\s\S]{0,300}addMessage\(chatId, threadId, 0, 'assistant', replyText/.test(task));
   }
 
