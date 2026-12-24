@@ -139,6 +139,11 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           agentId: activeAgent === 'default' ? undefined : activeAgent,
           turnId: runTurnId,
         });
+        // A scheduled run may stay silent when all is well (#95), so a crash has
+        // to be told apart from that in the chat, not only on the dashboard.
+        if (!isSynthesisTurn) {
+          await sendToChat(chatId, `❌ Scheduled task failed: ${message}`).catch(console.error);
+        }
       }
     };
 

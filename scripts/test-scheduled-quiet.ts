@@ -44,6 +44,18 @@ console.log('delivery');
   ok('heartbeats keep HEARTBEAT_OK', source.includes("if (isHeartbeat && replyText === 'HEARTBEAT_OK') return;"));
 }
 
+console.log('failures');
+{
+  const start = source.indexOf('const handleError = async');
+  const handler = source.slice(start, source.indexOf('\n    };\n', start));
+  const scheduled = handler.slice(handler.indexOf('} else if (runId) {'));
+  ok('a crashed scheduled run is posted with its error', scheduled.includes('sendToChat(chatId, `❌ Scheduled task failed: ${message}`)'));
+  ok('but not a synthesis turn', /if \(!isSynthesisTurn\) \{\n\s*await sendToChat/.test(scheduled));
+  ok('nor a heartbeat, which has no run id', source.includes('const recordCronRun = !specialistId && !isHeartbeat;'));
+  ok('a failed post does not throw', /Scheduled task failed: \$\{message\}`\)\.catch\(console\.error\)/.test(scheduled));
+  ok('setup and model errors both go through it', source.split('await handleError(err);').length === 3);
+}
+
 if (failed) {
   console.log(`\n${failed} check(s) failed`);
   process.exit(1);
