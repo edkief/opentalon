@@ -21,7 +21,9 @@ export function getSchedulingTools(chatId: string): ToolSet {
           .string()
           .describe(
             'Natural language description of what the agent should do when this task runs. ' +
-              'Be specific and self-contained, e.g. "Fetch the latest Bitcoin price and send a summary".',
+              'Be specific and self-contained, e.g. "Fetch the latest Bitcoin price and send a summary". ' +
+              'It always reports back to the chat, unless the description says when to stay quiet, ' +
+              'e.g. "Check the backup and only message me if it failed".',
           ),
         cron_expression: z
           .string()
@@ -105,7 +107,9 @@ export function getSchedulingTools(chatId: string): ToolSet {
           .string()
           .describe(
             'What the agent should do when the task runs. ' +
-              'Be specific and self-contained, e.g. "Remind me to take my medication".',
+              'Be specific and self-contained, e.g. "Remind me to take my medication". ' +
+              'It always reports back to the chat, unless the description says when to stay quiet, ' +
+              'e.g. "Check the backup and only message me if it failed".',
           ),
         delay_minutes: z
           .number()

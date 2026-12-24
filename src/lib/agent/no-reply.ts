@@ -3,8 +3,8 @@
  *
  * A synthesis turn replies with it when the spawning turn's answer already
  * covered the specialist's result: nothing is posted, and the run is still
- * stored in history. Plain scheduled tasks could use it to stay silent on
- * success (#95). Heartbeats keep their own `HEARTBEAT_OK`.
+ * stored in history. A scheduled run replies with it when its task asks for
+ * quiet and that case applies (#95, `telegram/scheduled-prompt.ts`). Heartbeats keep their own `HEARTBEAT_OK`.
  */
 export const NO_REPLY = 'NO_REPLY';
 

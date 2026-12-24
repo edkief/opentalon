@@ -848,6 +848,9 @@ export default function ScheduledTasksPage() {
                 rows={3}
                 className="text-sm resize-none"
               />
+              <p className="text-xs text-muted-foreground">
+                Each run posts its result. To keep it quiet, say when, e.g. &ldquo;only message me if the check fails&rdquo;.
+              </p>
             </div>
 
             {/* Cron expression */}

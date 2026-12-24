@@ -12,6 +12,7 @@ import type { NewConversation } from '../db/schema';
 import type { SpecialistSummary } from '../agent/log-bus';
 import type { Message } from '../agent/types';
 import type { TaskData } from '../scheduler';
+import { QUIET_REPLY_RULE } from './scheduled-prompt';
 
 export const RESUME_RUN_PREFIX = 'resume_run_';
 /** Telegram rejects callback data over 64 bytes. */
@@ -59,7 +60,8 @@ export function buildResumeTaskMessage(task: string): string {
     `Task: ${task}\n\n` +
     `Your previous run of this task stopped at the step limit; its steps and summary are above. ` +
     `Continue from where you left off. Don't redo work that is already done. ` +
-    `When the task is complete, report back to the user.`
+    `When the task is complete, report back to the user.\n\n` +
+    QUIET_REPLY_RULE
   );
 }
 

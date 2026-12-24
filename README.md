@@ -13,7 +13,7 @@ A self-hosted AI personal agent framework combining Telegram messaging, a web-ba
 - **MCP Tool Registry** — Model Context Protocol for extensible custom tools alongside 30+ built-in tools
 - **Skill Library** — File-based skill definitions (SKILL.md format) with supporting scripts
 - **Web Dashboard** — Config editor, log viewer, memory explorer, metrics, soul editor, workflow builder, and more
-- **Scheduled Tasks** — pg-boss-backed cron and one-shot job scheduling
+- **Scheduled Tasks** — pg-boss-backed cron and one-shot job scheduling. Say when a task should stay quiet (e.g. "only message me if the check fails") and those runs post nothing
 - **Secure Secrets** — One-time web links for requesting sensitive values from users; secrets.yaml for persistent credentials
 - **Real-Time Streaming** — SSE log streaming, specialist event streaming, and workflow execution streaming
 - **Multi-Provider LLM** — Anthropic, OpenAI, Mistral, Google, Minimax, and OpenAI-compatible backends via Vercel AI SDK with fallback chains

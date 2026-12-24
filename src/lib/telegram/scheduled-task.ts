@@ -30,6 +30,7 @@ import { enqueueForChat } from './state';
 import { specialistSlots } from '../concurrency/specialist-slots';
 import { isNoReply } from '../agent/no-reply';
 import { sendToChat, getBot } from './send';
+import { buildScheduledTaskMessage } from './scheduled-prompt';
 import { buildResumeHistory, buildResumeTaskMessage, stepLimitKeyboard, stepLimitNotice } from './scheduled-resume';
 
 /**
@@ -138,6 +139,11 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           agentId: activeAgent === 'default' ? undefined : activeAgent,
           turnId: runTurnId,
         });
+        // A scheduled run may stay silent when all is well (#95), so a crash has
+        // to be told apart from that in the chat, not only on the dashboard.
+        if (!isSynthesisTurn) {
+          await sendToChat(chatId, `❌ Scheduled task failed: ${message}`).catch(console.error);
+        }
       }
     };
 
@@ -290,10 +296,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
     } else if (resumeOfRunId) {
       taskMessage = buildResumeTaskMessage(description);
     } else {
-      taskMessage =
-        `[Scheduled Task Triggered]\n\n` +
-        `Task: ${description}\n\n` +
-        `Please carry out this task now and report back to the user.`;
+      taskMessage = buildScheduledTaskMessage(description);
     }
 
     const messages: Message[] = [
@@ -337,7 +340,7 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
       } else {
         response = await llmExecutor.chat({
           messages,
-          context: `Telegram chat_id: ${chatId}. Agent workspace: ${getWorkspaceDir()}. This is an automated run — no user is waiting. Complete the task and send a concise summary.${skillsContext}`,
+          context: `Telegram chat_id: ${chatId}. Agent workspace: ${getWorkspaceDir()}. This is an automated run — no user is waiting. Complete the task and send a concise summary, unless the message says how else to reply.${skillsContext}`,
           memoryScope: 'private',
           chatId,
           threadId,
@@ -519,11 +522,11 @@ export async function runScheduledTask(data: TaskData): Promise<void> {
           });
         }
 
-        if (isSynthesisTurn && isNoReply(replyText)) {
-          // The spawning turn's reply already covered these results (#101):
-          // post nothing. The run is still stored below, so history and the
-          // dashboard show it.
-          console.log(`[runScheduledTask] Synthesis turn for chat ${chatId} had nothing new; no reply sent.`);
+        if (!isHeartbeat && isNoReply(replyText)) {
+          // Post nothing: the spawning turn's reply already covered these results
+          // (#101), or the scheduled task asked for quiet in this case (#95). The
+          // run is still stored below, so history and the dashboard show it.
+          console.log(`[runScheduledTask] ${isSynthesisTurn ? 'Synthesis turn' : `Scheduled task ${data.taskId}`} for chat ${chatId} had nothing to report; no reply sent.`);
         } else {
           await sendToChat(chatId, isHeartbeat
             ? `💓 **Heartbeat**\n\n${replyText}`
