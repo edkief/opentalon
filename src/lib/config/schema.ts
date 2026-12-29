@@ -207,7 +207,7 @@ export const ConfigSchema = z.object({
       dangerousTools: z
         .array(z.string())
         .optional()
-        .describe('Tools that require explicit user approval before running. For MCP tools, which register under a server-prefixed name (e.g. "talonpress_publish_package"), either the bare name ("publish_package") or the full prefixed name matches.'),
+        .describe('Tools that require explicit user approval before running. For MCP tools, which register under a server-prefixed name (e.g. "talonpress_publish_package"), either the bare name ("publish_package") or the full prefixed name matches. Built-in TalonPress tools match the same way ("manage_database" or "talonpress_manage_database"); their read-only actions never ask.'),
       deferredTools: z
         .boolean()
         .optional()
@@ -306,7 +306,11 @@ export const ConfigSchema = z.object({
           url: z
             .string()
             .optional()
-            .describe('MCP API root of a TalonPress instance (e.g. "http://localhost:3000/api/mcp"). When set, the talonpress_publish helper plus list/status/visibility/delete tools are enabled.'),
+            .describe('MCP API root of a TalonPress instance (e.g. "http://localhost:3000/api/mcp"). When set, the talonpress_publish helper, the list/status/visibility/token/listing tools and the read-only actions of the server, storage, database, migration, backup and file tools are enabled.'),
+          enableDangerousTools: z
+            .boolean()
+            .optional()
+            .describe('Also enable the TalonPress tools and actions that can destroy or change package data: package delete, server deploy/stop, database writes, migrations, file writes, backups/restore, storage purge and transfer (default false). To be asked before one runs, also list it in tools.dangerousTools.'),
           transport: z
             .enum(['sse', 'streamable-http'])
             .optional()

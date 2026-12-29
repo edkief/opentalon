@@ -173,12 +173,17 @@ tools:
 
   # ── TalonPress (static web publishing) ──────────────────────────────────────
   # Enables a talonpress_publish helper (folder → deployed package) plus
-  # list/status/visibility/delete tools. Point url at the MCP API root.
+  # list/status/visibility tools and read-only access to package servers,
+  # databases, files and backups. Point url at the MCP API root.
   # Do NOT also add talonpress under mcpServers — that re-exposes the raw
   # publish/update MCP operations directly to the agent.
   #
   # talonpress:
   #   url: "http://localhost:3000/api/mcp"
+  #   # Also allow delete, deploy, database/file writes, restore, purge, transfer.
+  #   # To be asked first, list tools in dangerousTools above, e.g. manage_database
+  #   # (tools covered by `allowlist` are approved without asking).
+  #   # enableDangerousTools: true
   #   # transport: streamable-http   # or "sse"
   #   # headers:
   #   #   Authorization: "Bearer ..."

@@ -40,7 +40,7 @@ const TOOL_FAMILY_BUILDERS: Record<ToolFamily, (opts?: BuiltInToolsOpts) => Tool
   agents: (opts) => getAgentTools(opts),
   communication: (opts) => getCommunicationTools(opts),
   files: (opts) => getFileTools(opts),
-  talonpress: () => getTalonpressTools(),
+  talonpress: (opts) => getTalonpressTools(opts),
   scheduling: (opts) => (opts?.chatId ? getSchedulingTools(opts.chatId) : {}),
 };
 

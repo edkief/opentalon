@@ -2,11 +2,18 @@ import type { ToolSet } from 'ai';
 import { getTalonpressTools as _getTalonpressTools, type TalonpressConfig } from '@talonpress/mcp-tools';
 import { configManager } from '../config';
 import { getWorkspaceDir } from './skills';
+import { getDangerousToolNames } from './dangerous';
+import { applyTalonpressPolicy } from './talonpress-policy';
+import type { BuiltInToolsOpts } from './types';
 
-export function getTalonpressTools(): ToolSet {
+export function getTalonpressTools(opts?: Pick<BuiltInToolsOpts, 'sendApprovalRequest'>): ToolSet {
   const cfg = configManager.get().tools?.talonpress;
   if (!cfg?.url) return {};
-  return _getTalonpressTools(cfg as TalonpressConfig, getWorkspaceDir());
+  return applyTalonpressPolicy(_getTalonpressTools(cfg as TalonpressConfig, getWorkspaceDir()), {
+    enableDangerousTools: cfg.enableDangerousTools ?? false,
+    dangerousTools: getDangerousToolNames(),
+    sendApprovalRequest: opts?.sendApprovalRequest,
+  });
 }
 
 /**
