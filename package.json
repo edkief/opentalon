@@ -77,7 +77,7 @@
     "@monaco-editor/react": "^4.7.0",
     "@qdrant/js-client-rest": "^1.19.0",
     "@tailwindcss/typography": "^0.5.19",
-    "@talonpress/mcp-tools": "latest",
+    "@talonpress/mcp-tools": "^0.6.1",
     "@telegraf/entity": "^0.7.0",
     "@telegraf/types": "^9.2.1",
     "@uiw/react-md-editor": "^4.0.11",
