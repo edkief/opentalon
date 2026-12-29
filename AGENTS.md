@@ -94,6 +94,7 @@ An agent with `executor: pi` runs **every** turn in pi (requires `harness.pi.ena
 | `email/imap-manager.ts`, `email/process-inbound.ts` | IMAP IDLE, resync; inbound dedup and threading |
 | `tools/built-in.ts` | Resolves which built-in tool families are injected per request |
 | `tools/registry.ts` | MCP client registry; also registers Playwright MCP (`@playwright/mcp`, stdio) when `tools.browser.enabled` |
+| `tools/talonpress-policy.ts` | Which `@talonpress/mcp-tools` tools and actions an agent gets (`enableDangerousTools`) and which ask (`dangerousTools`). Lists what is **safe**, so new library tools stay off until listed |
 | `tools/loop-breaker.ts` | Blocks repeated identical tool calls, per execution context |
 | `workflow/engine.ts` | Stateless workflow engine. Node types: `agent`, `parallel`, `condition` (JS expression), `hitl`, `input`, `output` |
 | `soul/soul-manager.ts` | AGENT.md parsing, snapshots, hot-reload |
@@ -118,7 +119,7 @@ The pi adapter is vendored from edkief/ralph; keep each file's provenance header
 
 Tests: `test:pi-translate`, `test:pi-session`, `test:pi-task`, `test:pi-gate`, `test:agent-executor`, `test:harness-steps`, `test:harness-chat` (fixtures and `fake-pi.mjs` in `scripts/fixtures/pi/`). Real pi smoke test: `pnpm pi:smoke "<prompt>"`. New pi version: re-record fixtures (`scripts/fixtures/pi/README.md`) and widen `PI_VERSION_RANGE`.
 
-Other tests: `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:scheduled-quiet` (pure; silent scheduled runs, failure posts), `test:turn-data` (pure), `test:prompt-prefix` (pure; consecutive steps only add to the prompt, checked on real adapters' request bodies), `test:compaction` (pure; history stability across turns, trigger, failures, concurrency), `test:compaction-db` (needs a migrated Postgres, else skips), `test:todo-loop` (state notes and run-scope isolation; run without `DATABASE_URL`), `test:turn-data-db` and `test:run-scope-db` (need a migrated Postgres in `DATABASE_URL`, else skip).
+Other tests: `test:talonpress-tools` (pure; TalonPress opt-in and approvals), `test:turn-deliveries` (pure; mid-turn delivery, dispatch order, synthesis), `test:supervisor-await` (pure; slots, supervisor waits), `test:turn-queue`, `test:turn-recovery` and `test:cancellation` (pure), `test:scheduled-resume` (pure fakes), `test:scheduled-quiet` (pure; silent scheduled runs, failure posts), `test:turn-data` (pure), `test:prompt-prefix` (pure; consecutive steps only add to the prompt, checked on real adapters' request bodies), `test:compaction` (pure; history stability across turns, trigger, failures, concurrency), `test:compaction-db` (needs a migrated Postgres, else skips), `test:todo-loop` (state notes and run-scope isolation; run without `DATABASE_URL`), `test:turn-data-db` and `test:run-scope-db` (need a migrated Postgres in `DATABASE_URL`, else skip).
 
 ## Configuration
 
@@ -150,6 +151,9 @@ tools:
   skillsDir: "/workspace/skills"
   loopBreaker: { enabled: true, repeats: 3, window: 6, requireIdenticalOutput: true, outputHashChars: 0 }
   browser: { enabled: false }
+  talonpress:
+    url: ...                        # enables the talonpress_* tools
+    enableDangerousTools: false     # true adds delete, deploy, writes, restore, purge, transfer; dangerousTools can then make them ask
   mcpServers: [...]
 telegram:
   attachments:                      # inbound files (#97)
